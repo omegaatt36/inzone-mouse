@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/inzone-core", "crates/inzone-transport", "crates/inzone-cli"]
+members = [
+    "crates/inzone-core",
+    "crates/inzone-transport",
+    "crates/inzone-cli",
+    "crates/inzone-gui",
+]
 
 [workspace.package]
 version = "0.0.1"
@@ -16,3 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 anyhow = "1"
+# Exact pin: GPUI is pre-1.0 and breaks its API between minor releases.
+gpui = "=0.3.0"
+# Without wayland and x11 the Linux platform starts headless and opens no window.
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
