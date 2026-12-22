@@ -3,6 +3,7 @@ name = "inzone-core"
 description = "Pure protocol types for the Sony INZONE Mouse-A. No IO."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true

@@ -3,6 +3,7 @@ name = "inzone-cli"
 description = "Command line tool for the Sony INZONE Mouse-A."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "inzone"

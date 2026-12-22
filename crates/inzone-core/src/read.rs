@@ -278,7 +278,7 @@ pub enum KeyAction {
 pub fn key_actions(data: &[u8]) -> Result<[KeyAction; 5], DecodeError> {
     expect_len("key actions", data, 15)?;
     let mut out = [KeyAction::None; 5];
-    for (slot, chunk) in out.iter_mut().zip(data.chunks_exact(3)) {
+    for (slot, chunk) in out.iter_mut().zip(data.as_chunks::<3>().0) {
         *slot = match chunk[0] {
             0xff => KeyAction::None,
             0x00 => KeyAction::Mouse(chunk[1]),
