@@ -35,3 +35,40 @@ fn get_rejects_a_bad_profile_before_touching_the_mouse() {
     assert!(!ok);
     assert!(out.contains("outside 1..=4"), "{out}");
 }
+
+#[test]
+fn set_without_allow_write_only_prints() {
+    let (ok, out) = inzone(&["--fake", "wired", "set", "dpi", "1600"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("not sent"), "{out}");
+    assert!(out.contains("20 07 10 02 1f 00"), "{out}");
+}
+
+#[test]
+fn set_with_allow_write_and_save() {
+    let (ok, out) = inzone(&[
+        "--fake",
+        "dongle",
+        "set",
+        "--profile",
+        "2",
+        "--allow-write",
+        "--save",
+        "button",
+        "side1",
+        "media:play-pause",
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("sent 1 frame(s)"), "{out}");
+    assert!(out.contains("sent 3 frame(s)"), "{out}");
+}
+
+#[test]
+fn set_rejects_bad_values() {
+    let (ok, out) = inzone(&["--fake", "wired", "set", "dpi", "825"]);
+    assert!(!ok);
+    assert!(out.contains("steps of 50"), "{out}");
+    let (ok, out) = inzone(&["--fake", "wired", "set", "button", "side3", "off"]);
+    assert!(!ok);
+    assert!(out.contains("side3"), "{out}");
+}

@@ -15,7 +15,10 @@ use inzone_core::ids::{self, Link};
 
 use crate::{Mouse, Port, TransportError};
 
+const ACK: [u8; 2] = [0xec, 0xac];
 const NAK_INDEX: [u8; 3] = [0xec, 0xfa, 2];
+const NAK_LENGTH: [u8; 3] = [0xec, 0xfa, 3];
+const NAK_DATA: [u8; 3] = [0xec, 0xfa, 4];
 
 #[derive(Debug, Clone)]
 pub struct FakeProfile {
@@ -45,6 +48,8 @@ pub struct FakeState {
     /// Push a battery notification ahead of every answer, to exercise the
     /// code that has to skip unsolicited frames.
     pub noisy: bool,
+    /// Profiles that got the last part of a save, in order.
+    pub saved: Vec<u8>,
 }
 
 impl FakeState {
@@ -78,6 +83,7 @@ impl FakeState {
             ],
             button_defaults: defaults,
             noisy: false,
+            saved: Vec::new(),
         }
     }
 }
@@ -125,10 +131,9 @@ impl FakeMouse {
             packet: request.packet,
             data,
         };
-        if request.command != Command::Get as u8 {
-            // Set commands are not modelled yet; refuse them like an unknown
-            // command so nothing pretends to have been written.
-            return vec![reply(vec![0xec, 0xfa, 0])];
+        if request.command == Command::Set as u8 {
+            drop(state);
+            return vec![reply(self.apply_set(request))];
         }
         let profile = request.packet.profile();
         let per_profile = (1..=4)
@@ -176,6 +181,99 @@ impl FakeMouse {
         }
         out.extend(frames);
         out
+    }
+}
+
+impl FakeMouse {
+    /// Applies a set the way the doc describes and returns the answer data.
+    /// Single sets change the profile in place; the real mouse may only change
+    /// the live setting until a save, which is not known yet.
+    fn apply_set(&self, request: &Frame) -> Vec<u8> {
+        let mut state = self.state.borrow_mut();
+        let d = request.data.as_slice();
+        let profile = request.packet.profile();
+
+        // Device-wide sets carry profile 0 in the packet byte.
+        match (request.index, d) {
+            (0x00, [p]) if (1..=4).contains(p) => {
+                state.active_profile = *p;
+                return ACK.to_vec();
+            }
+            (0x00, [_]) => return NAK_DATA.to_vec(),
+            (0x01, [bits]) if *bits <= 0x0f => {
+                state.profile_enable = *bits;
+                return ACK.to_vec();
+            }
+            (0x00 | 0x01, _) => return NAK_LENGTH.to_vec(),
+            _ => {}
+        }
+
+        if !(1..=4).contains(&profile) {
+            return NAK_INDEX.to_vec();
+        }
+        let p = &mut state.profiles[usize::from(profile - 1)];
+        let ok = match (request.index, d) {
+            (0x03, [v]) if *v <= 2 => {
+                p.function[2] = *v;
+                true
+            }
+            (0x05, [b, r, g, bl]) if *b <= 100 => {
+                p.function[6..10].copy_from_slice(&[*b, *r, *g, *bl]);
+                true
+            }
+            (0x06, [v]) if *v <= 1 => {
+                p.function[1] = *v;
+                true
+            }
+            (0x07, [lo, hi]) => {
+                let raw = u16::from_le_bytes([*lo, *hi]);
+                if (1..=599).contains(&raw) {
+                    p.function[3..5].copy_from_slice(&[*lo, *hi]);
+                    true
+                } else {
+                    false
+                }
+            }
+            (0x08, [v]) if *v <= 1 => {
+                p.function[5] = *v;
+                true
+            }
+            (0x10, [v]) if *v <= 4 => {
+                p.function[0] = *v;
+                true
+            }
+            (0x09, [b, mode, _, _, t0, t1, t2]) if (1..=5).contains(b) => {
+                let i = usize::from(b - 1);
+                p.button_modes[i] = *mode;
+                p.remap[i * 3..i * 3 + 3].copy_from_slice(&[*t0, *t1, *t2]);
+                true
+            }
+            (0x50, _) => match (request.packet.part(), d.len()) {
+                (0, 10) => {
+                    p.function.copy_from_slice(d);
+                    true
+                }
+                (1, 5) => {
+                    p.button_modes.copy_from_slice(d);
+                    true
+                }
+                (2, 15) => {
+                    p.remap.copy_from_slice(d);
+                    state.saved.push(profile);
+                    true
+                }
+                _ => return NAK_LENGTH.to_vec(),
+            },
+            (0x03 | 0x05..=0x10, _) => false,
+            // Anything else, including dongle pairing (4) and firmware
+            // update (0x6E), is refused.
+            _ => return NAK_INDEX.to_vec(),
+        };
+        if ok {
+            ACK.to_vec()
+        } else {
+            NAK_DATA.to_vec()
+        }
     }
 }
 

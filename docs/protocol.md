@@ -153,9 +153,10 @@ The mouse answers one request with several input reports (Seen):
 
 All Seen.
 
-## Set commands (command `0x20`), not implemented yet
+## Set commands (command `0x20`)
 
-Listed so the write side can be built later. Each answer is the `EC AC` ack.
+`inzone set` and `inzone save` build these, except profile enable, profile
+name, dongle pairing and firmware update. Each answer is the `EC AC` ack.
 
 | index | name | data | Status |
 |---|---|---|---|
