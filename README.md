@@ -7,8 +7,9 @@ a Rust CLI that speaks the same HID protocol through hidapi, so it works on
 Linux, macOS and Windows. A GPUI desktop app on top of the same core crate is
 planned.
 
-**Status:** read-only. Write commands come after the read path has been checked
-on a real mouse. The protocol is in [docs/protocol.md](docs/protocol.md).
+**Status:** reads and writes are implemented, but nothing has been checked on a
+real mouse yet. Write commands print the frames they would send unless you add
+`--allow-write`. The protocol is in [docs/protocol.md](docs/protocol.md).
 
 ## Crates
 
@@ -38,7 +39,22 @@ inzone info                 # firmware, battery, active profile, profile names
 inzone get                  # DPI, polling rate, lift-off, LED, buttons
 inzone get --profile 2
 inzone capture inzone-capture.jsonl --diff
+
+# writes: print only, until --allow-write
+inzone set dpi 1600
+inzone set --profile 2 polling-rate 4000
+inzone set led ff8000 --brightness 60
+inzone set button side1 key:ctrl+c
+inzone set button side2 media:play-pause
+inzone set --allow-write --save dpi 1600   # send, then store in onboard memory
+inzone save --profile 2 --allow-write
+inzone set active-profile 3 --allow-write
 ```
+
+A single `set` most likely changes only the live setting; `--save` (or
+`inzone save`) writes the profile to onboard memory the way Sony's Save button
+does. Firmware update and dongle pairing are not implemented and cannot be
+sent.
 
 Add `--fake wired` or `--fake dongle` to `info` or `get` to run against a
 simulated mouse. It answers the way `docs/protocol.md` describes, so it shows

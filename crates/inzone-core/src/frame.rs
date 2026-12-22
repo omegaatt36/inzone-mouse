@@ -49,6 +49,27 @@ pub enum GetIndex {
     ChargeStatus = 9,
 }
 
+/// `index` values for `Command::Set` that this crate is willing to send.
+///
+/// Dongle pairing (4) and firmware update (0x6E) are left out on purpose: the
+/// web app never sends them, so their payloads are unknown, and a wrong one
+/// could unpair the dongle or brick the mouse. Leaving them out of the enum
+/// means no code path here can build them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetIndex {
+    ActiveProfile = 0,
+    ProfileEnable = 1,
+    ProfileName = 2,
+    LiftOff = 3,
+    Led = 5,
+    AngleSnap = 6,
+    Dpi = 7,
+    MotionSync = 8,
+    Button = 9,
+    PollingRate = 0x10,
+    SaveProfile = 0x50,
+}
+
 /// `index` values for `Command::Notification`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifyIndex {
@@ -141,6 +162,16 @@ impl Frame {
             index: index as u8,
             packet: Packet::new(profile, 0),
             data: Vec::new(),
+        }
+    }
+
+    /// A set request carrying `data`.
+    pub fn set(index: SetIndex, packet: Packet, data: Vec<u8>) -> Self {
+        Self {
+            command: Command::Set as u8,
+            index: index as u8,
+            packet,
+            data,
         }
     }
 
