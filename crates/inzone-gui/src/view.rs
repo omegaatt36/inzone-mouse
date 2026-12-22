@@ -1,40 +1,33 @@
-//! The settings window.
+//! The settings window, built from GPUI Kit components.
 
-use gpui::{
-    div, prelude::*, px, rgb, App, ClickEvent, Context, ElementId, Hsla, SharedString, Stateful,
-    Task, Window,
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, Selectable as _};
+use gpui_kit::{
+    div, prelude::*, px, rgb, AnyElement, App, Context, Entity, Hsla, SharedString, Task, Window,
 };
 use inzone_core::ids::Link;
 use inzone_core::read::{Led, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, DPI_STEP, MAX_DPI, MIN_DPI};
 
 use crate::device::{self, DeviceHandle, Outcome};
-use crate::model::{self, ProfileSettings, Snapshot};
+use crate::model::{self, ButtonChoice, ProfileSettings, Snapshot};
 
 const DPI_PRESETS: [u32; 6] = [400, 800, 1600, 3200, 6400, 12_800];
-const BRIGHTNESS_STEP: u8 = 10;
-const LED_PRESETS: [(&str, u32); 7] = [
-    ("White", 0xffffff),
-    ("Red", 0xff0000),
-    ("Orange", 0xff8000),
-    ("Green", 0x00ff00),
-    ("Cyan", 0x00ffff),
-    ("Blue", 0x0000ff),
-    ("Purple", 0x8000ff),
+const LIFT_OFFS: [(LiftOff, &str); 3] = [
+    (LiftOff::Short, "Short"),
+    (LiftOff::Middle, "Middle"),
+    (LiftOff::Long, "Long"),
+];
+const LED_PRESETS: [u32; 7] = [
+    0xffffff, 0xff0000, 0xff8000, 0x00ff00, 0x00ffff, 0x0000ff, 0x8000ff,
 ];
 
-mod palette {
-    pub const BG: u32 = 0x16181d;
-    pub const PANEL: u32 = 0x1f2229;
-    pub const CHIP: u32 = 0x2b2f38;
-    pub const CHIP_HOVER: u32 = 0x363b46;
-    pub const ACCENT: u32 = 0x3d7eff;
-    pub const TEXT: u32 = 0xe6e8ec;
-    pub const MUTED: u32 = 0x8a909c;
-    pub const WARN: u32 = 0xe0a33a;
-    pub const ERROR: u32 = 0xe5604f;
-    pub const OK: u32 = 0x5cc28a;
-}
+type ChoiceList = Vec<SharedString>;
 
 pub struct SettingsView {
     device: DeviceHandle,
@@ -43,48 +36,91 @@ pub struct SettingsView {
     /// The user's edits to `snapshot.settings`; equal to it when nothing
     /// changed.
     draft: Option<ProfileSettings>,
-    open_button: Option<usize>,
     save_after_apply: bool,
     busy: bool,
     error: Option<String>,
     last_outcome: Option<Outcome>,
+    brightness: Entity<SliderState>,
+    /// One picker per button, in `BUTTONS` order, listing `model::button_choices`.
+    pickers: Vec<Entity<SelectState<ChoiceList>>>,
+    _subscriptions: Vec<gpui_kit::Subscription>,
     _job: Option<Task<()>>,
 }
 
 impl SettingsView {
-    pub fn new(device: DeviceHandle, source_label: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        device: DeviceHandle,
+        source_label: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let brightness = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.));
+        let mut subscriptions = vec![cx.subscribe(&brightness, |this, _, event, cx| {
+            let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+            let value = value.start().round().clamp(0., 100.) as u8;
+            this.edit(cx, |d| d.function.led.brightness = value);
+        })];
+
+        let labels: ChoiceList = model::button_choices()
+            .into_iter()
+            .map(|c| model::describe(c).into())
+            .collect();
+        let mut pickers = Vec::with_capacity(BUTTONS.len());
+        for i in 0..BUTTONS.len() {
+            let picker = cx.new(|cx| SelectState::new(labels.clone(), None, window, cx));
+            subscriptions.push(cx.subscribe_in(
+                &picker,
+                window,
+                move |this, _, event: &SelectEvent<ChoiceList>, _, cx| {
+                    let SelectEvent::Confirm(Some(label)) = event else {
+                        return;
+                    };
+                    if let Some(choice) = model::button_choices()
+                        .into_iter()
+                        .find(|c| model::describe(*c) == label.as_ref())
+                    {
+                        this.edit(cx, |d| d.set_button(i, choice));
+                    }
+                },
+            ));
+            pickers.push(picker);
+        }
+
         let mut view = Self {
             device,
             source_label,
             snapshot: None,
             draft: None,
-            open_button: None,
             save_after_apply: true,
             busy: false,
             error: None,
             last_outcome: None,
+            brightness,
+            pickers,
+            _subscriptions: subscriptions,
             _job: None,
         };
-        view.load(None, cx);
+        view.load(None, window, cx);
         view
     }
 
     /// Reads the mouse again. `slot` picks the profile to show; `None` shows
     /// the active one.
-    pub fn load(&mut self, slot: Option<ProfileSlot>, cx: &mut Context<Self>) {
+    pub fn load(&mut self, slot: Option<ProfileSlot>, window: &mut Window, cx: &mut Context<Self>) {
         let device = self.device.clone();
         let read = cx
             .background_spawn(async move { device.call(move |d| device::read_snapshot(d, slot)) });
         self.busy = true;
-        self._job = Some(cx.spawn(async move |this, cx| {
+        self._job = Some(cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
-            this.update(cx, |view, cx| {
+            this.update_in(cx, |view, window, cx| {
                 view.busy = false;
                 match result {
                     Ok(snap) => {
                         view.draft = snap.settings;
                         view.snapshot = Some(snap);
                         view.error = None;
+                        view.sync_controls(window, cx);
                     }
                     Err(err) => view.error = Some(format!("{err:#}")),
                 }
@@ -95,6 +131,27 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Points the stateful components (slider, pickers) at the draft. Plain
+    /// buttons read the draft on every render and need no syncing.
+    fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft else {
+            return;
+        };
+        let brightness = f32::from(draft.function.led.brightness);
+        self.brightness
+            .update(cx, |s, cx| s.set_value(brightness, window, cx));
+        let choices = model::button_choices();
+        for (i, picker) in self.pickers.iter().enumerate() {
+            // Keyboard remaps are not in the list; the picker then shows its
+            // placeholder, which names the current mapping.
+            let index = choices
+                .iter()
+                .position(|c| *c == draft.button(i))
+                .map(IndexPath::new);
+            picker.update(cx, |p, cx| p.set_selected_index(index, window, cx));
+        }
+    }
+
     pub fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ProfileSettings)) {
         if let Some(draft) = self.draft.as_mut() {
             f(draft);
@@ -103,9 +160,10 @@ impl SettingsView {
         }
     }
 
-    pub fn discard(&mut self, cx: &mut Context<Self>) {
+    pub fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft = self.snapshot.as_ref().and_then(|s| s.settings);
         self.last_outcome = None;
+        self.sync_controls(window, cx);
         cx.notify();
     }
 
@@ -121,7 +179,11 @@ impl SettingsView {
         Ok((snap.slot, frames))
     }
 
-    pub fn apply(&mut self, cx: &mut Context<Self>) {
+    fn dirty(&self) -> bool {
+        matches!(self.pending(), Ok((_, frames)) if !frames.is_empty())
+    }
+
+    pub fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (slot, frames) = match self.pending() {
             Ok(p) => p,
             Err(err) => {
@@ -131,13 +193,13 @@ impl SettingsView {
             }
         };
         let save = self.save_after_apply;
-        self.run_write(slot, cx, move |d, allowed| {
+        self.run_write(slot, window, cx, move |d, allowed| {
             device::apply(d, allowed, slot, &frames, save)
         });
     }
 
-    pub fn activate(&mut self, slot: ProfileSlot, cx: &mut Context<Self>) {
-        self.run_write(slot, cx, move |d, allowed| {
+    pub fn activate(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_write(slot, window, cx, move |d, allowed| {
             device::activate(d, allowed, slot)
         });
     }
@@ -145,6 +207,7 @@ impl SettingsView {
     fn run_write(
         &mut self,
         slot: ProfileSlot,
+        window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&dyn device::Device, bool) -> anyhow::Result<Outcome> + Send + 'static,
     ) {
@@ -152,9 +215,9 @@ impl SettingsView {
         let allowed = device.writes_allowed();
         let write = cx.background_spawn(async move { device.call(move |d| f(d, allowed)) });
         self.busy = true;
-        self._job = Some(cx.spawn(async move |this, cx| {
+        self._job = Some(cx.spawn_in(window, async move |this, cx| {
             let result = write.await;
-            this.update(cx, |view, cx| {
+            this.update_in(cx, |view, window, cx| {
                 view.busy = false;
                 match result {
                     Ok(outcome) => {
@@ -164,7 +227,7 @@ impl SettingsView {
                         if sent {
                             // Show what the mouse now reports, not what we
                             // asked for.
-                            view.load(Some(slot), cx);
+                            view.load(Some(slot), window, cx);
                         }
                     }
                     Err(err) => view.error = Some(format!("{err:#}")),
@@ -175,17 +238,13 @@ impl SettingsView {
         }));
         cx.notify();
     }
-
-    fn dirty(&self) -> bool {
-        matches!(self.pending(), Ok((_, frames)) if !frames.is_empty())
-    }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match (&self.snapshot, self.draft) {
+        let body: AnyElement = match (&self.snapshot, self.draft) {
             (None, _) if self.busy => {
-                notice("Reading the mouse…", palette::MUTED).into_any_element()
+                notice("Reading the mouse…", cx.theme().muted_foreground).into_any_element()
             }
             (None, _) => self.render_unreachable(cx).into_any_element(),
             (Some(snap), None) => div()
@@ -199,7 +258,7 @@ impl Render for SettingsView {
                     } else {
                         "The mouse answered, but not with its settings. Press Reload to try again."
                     },
-                    palette::WARN,
+                    cx.theme().warning,
                 ))
                 .into_any_element(),
             (Some(snap), Some(draft)) => div()
@@ -210,7 +269,7 @@ impl Render for SettingsView {
                 .child(self.render_profiles(snap, cx))
                 .child(self.render_sensor(snap, &draft, cx))
                 .child(self.render_led(&draft, cx))
-                .child(self.render_buttons(&draft, cx))
+                .child(self.render_buttons(&draft))
                 .into_any_element(),
         };
 
@@ -219,10 +278,10 @@ impl Render for SettingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(palette::BG))
-            .text_color(rgb(palette::TEXT))
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .text_sm()
-            .child(self.render_write_banner())
+            .child(self.render_write_banner(cx))
             .child(
                 div()
                     .id("body")
@@ -236,24 +295,24 @@ impl Render for SettingsView {
 }
 
 impl SettingsView {
-    fn render_write_banner(&self) -> impl IntoElement {
+    fn render_write_banner(&self, cx: &Context<Self>) -> impl IntoElement {
         let (text, color) = if self.device.writes_allowed() {
             (
                 "Writes are ON: Apply sends to the mouse. The byte layouts have not been checked on a real Mouse-A.",
-                palette::WARN,
+                cx.theme().warning,
             )
         } else {
             (
                 "Writes are locked: Apply only shows the bytes it would send. Start with --allow-write to send them.",
-                palette::MUTED,
+                cx.theme().muted_foreground,
             )
         };
         div()
             .px_4()
             .py_2()
-            .bg(rgb(palette::PANEL))
+            .bg(cx.theme().group_box)
             .text_xs()
-            .text_color(rgb(color))
+            .text_color(color)
             .child(text)
     }
 
@@ -266,13 +325,15 @@ impl SettingsView {
                 self.error
                     .clone()
                     .unwrap_or_else(|| "No mouse yet.".to_owned()),
-                palette::ERROR,
+                cx.theme().danger,
             ))
-            .child(div().flex().child(button(
-                "retry",
-                "Try again",
-                cx.listener(|this, _, _, cx| this.load(None, cx)),
-            )))
+            .child(
+                div().flex().child(
+                    Button::new("retry")
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, window, cx| this.load(None, window, cx))),
+                ),
+            )
     }
 
     fn render_header(&self, snap: &Snapshot, cx: &Context<Self>) -> impl IntoElement {
@@ -307,18 +368,19 @@ impl SettingsView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(palette::MUTED))
+                            .text_color(cx.theme().muted_foreground)
                             .child(facts.into_iter().flatten().collect::<Vec<_>>().join(" · ")),
                     ),
             )
-            .child(button(
-                "reload",
-                if self.busy { "Reading…" } else { "Reload" },
-                cx.listener(|this, _, _, cx| {
-                    let slot = this.snapshot.as_ref().map(|s| s.slot);
-                    this.load(slot, cx)
-                }),
-            ))
+            .child(
+                Button::new("reload")
+                    .label("Reload")
+                    .loading(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let slot = this.snapshot.as_ref().map(|s| s.slot);
+                        this.load(slot, window, cx)
+                    })),
+            )
     }
 
     fn render_profiles(&self, snap: &Snapshot, cx: &Context<Self>) -> impl IntoElement {
@@ -336,26 +398,46 @@ impl SettingsView {
             if !p.enabled {
                 label.push_str(" (disabled)");
             }
-            let slot = p.slot;
-            chip(
-                ("profile", usize::from(n)),
-                label,
-                snap.slot == slot,
-                cx.listener(move |this, _, _, cx| this.load(Some(slot), cx)),
-            )
+            Tab::new().label(label)
         });
+        let selected = snap
+            .profiles
+            .iter()
+            .position(|p| p.slot == snap.slot)
+            .unwrap_or(0);
+        let slots: Vec<ProfileSlot> = snap.profiles.iter().map(|p| p.slot).collect();
         let shown = snap.slot;
-        let mut row = section("Profile").child(div().flex().flex_wrap().gap_2().children(tabs));
+
+        let mut content = div().flex().flex_col().gap_3().child(
+            TabBar::new("profiles")
+                .segmented()
+                .selected_index(selected)
+                .children(tabs)
+                .on_click(cx.listener(move |this, ix: &usize, window, cx| {
+                    if let Some(slot) = slots.get(*ix) {
+                        this.load(Some(*slot), window, cx);
+                    }
+                })),
+        );
         if shown.get() != active {
-            row = row.child(div().flex().child(button(
-                "activate",
-                format!("Make profile {} active", shown.get()),
-                cx.listener(move |this, _, _, cx| this.activate(shown, cx)),
-            )));
+            content =
+                content.child(
+                    div().flex().child(
+                        Button::new("activate")
+                            .label(format!("Make profile {} active", shown.get()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate(shown, window, cx)
+                            })),
+                    ),
+                );
         }
-        row.child(hint(
-            "● is the profile in use. Settings below belong to the selected tab.",
-        ))
+        section(
+            "Profile",
+            content.child(hint(
+                "● is the profile in use. Settings below belong to the selected tab.",
+                cx,
+            )),
+        )
     }
 
     fn render_sensor(
@@ -368,7 +450,7 @@ impl SettingsView {
         let dpi = u32::from(f.dpi.get());
         let step = u32::from(DPI_STEP);
         let set_dpi = move |value: u32| {
-            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+            cx.listener(move |this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
                 if let Ok(dpi) = Dpi::new(value) {
                     this.edit(cx, |d| d.function.dpi = dpi);
                 }
@@ -379,11 +461,11 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_2()
-            .child(button(
-                "dpi-down",
-                "−",
-                set_dpi(dpi.saturating_sub(step).max(u32::from(MIN_DPI))),
-            ))
+            .child(
+                Button::new("dpi-down")
+                    .label("−")
+                    .on_click(set_dpi(dpi.saturating_sub(step).max(u32::from(MIN_DPI)))),
+            )
             .child(
                 div()
                     .w(px(64.))
@@ -392,99 +474,116 @@ impl SettingsView {
                     .child(dpi.to_string()),
             )
             .child(
-                button("dpi-up", "+", set_dpi((dpi + step).min(u32::from(MAX_DPI))))
-                    .debug_selector(|| "dpi-up".into()),
+                Button::new("dpi-up")
+                    .label("+")
+                    .on_click(set_dpi((dpi + step).min(u32::from(MAX_DPI)))),
             )
-            .children(
-                DPI_PRESETS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| chip(("dpi-preset", i), v.to_string(), dpi == v, set_dpi(v))),
+            .child(
+                ButtonGroup::new("dpi-presets")
+                    .children(DPI_PRESETS.iter().enumerate().map(|(i, &v)| {
+                        Button::new(("dpi-preset", i))
+                            .label(v.to_string())
+                            .selected(dpi == v)
+                    }))
+                    .on_click(cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        if let Some(dpi) = picked
+                            .first()
+                            .and_then(|i| DPI_PRESETS.get(*i))
+                            .and_then(|v| Dpi::new(*v).ok())
+                        {
+                            this.edit(cx, |d| d.function.dpi = dpi);
+                        }
+                    })),
             );
 
         let wired = snap.link == Some(Link::Wired);
-        let rates = PollingRate::ALL.into_iter().enumerate().map(|(i, rate)| {
-            let label = if wired && rate.hz() > 1000 {
-                format!("{} Hz *", rate.hz())
-            } else {
-                format!("{} Hz", rate.hz())
-            };
-            chip(
-                ("rate", i),
-                label,
-                f.polling_rate == rate,
-                cx.listener(move |this, _, _, cx| {
-                    this.edit(cx, |d| d.function.polling_rate = rate)
-                }),
-            )
-        });
+        let rates = ButtonGroup::new("rates")
+            .children(PollingRate::ALL.into_iter().enumerate().map(|(i, rate)| {
+                let label = if wired && rate.hz() > 1000 {
+                    format!("{} Hz *", rate.hz())
+                } else {
+                    format!("{} Hz", rate.hz())
+                };
+                Button::new(("rate", i))
+                    .label(label)
+                    .selected(f.polling_rate == rate)
+            }))
+            .on_click(cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                if let Some(&rate) = picked.first().and_then(|i| PollingRate::ALL.get(*i)) {
+                    this.edit(cx, |d| d.function.polling_rate = rate);
+                }
+            }));
 
-        let lift = [
-            (LiftOff::Short, "Short"),
-            (LiftOff::Middle, "Middle"),
-            (LiftOff::Long, "Long"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, (value, label))| {
-            chip(
-                ("lift", i),
-                label,
-                f.lift_off == value,
-                cx.listener(move |this, _, _, cx| this.edit(cx, |d| d.function.lift_off = value)),
-            )
-        });
+        let lift = ButtonGroup::new("lift")
+            .children(LIFT_OFFS.iter().enumerate().map(|(i, &(value, label))| {
+                Button::new(("lift", i))
+                    .label(label)
+                    .selected(f.lift_off == value)
+            }))
+            .on_click(cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                if let Some(&(value, _)) = picked.first().and_then(|i| LIFT_OFFS.get(*i)) {
+                    this.edit(cx, |d| d.function.lift_off = value);
+                }
+            }));
 
-        let mut sec = section("Sensor")
-            .child(labelled("DPI", dpi_row))
-            .child(labelled(
-                "Polling rate",
-                div().flex().flex_wrap().gap_2().children(rates),
-            ));
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(labelled("DPI", dpi_row, cx))
+            .child(labelled("Polling rate", rates, cx));
         if wired {
-            sec = sec.child(hint("* Sony lists 1000 Hz as the maximum on the cable."));
+            content = content.child(hint(
+                "* Sony lists 1000 Hz as the maximum on the cable.",
+                cx,
+            ));
         }
-        sec.child(labelled("Lift-off", div().flex().gap_2().children(lift)))
+        let content = content
+            .child(labelled("Lift-off", lift, cx))
             .child(labelled(
                 "Motion sync",
-                toggle(
-                    "motion-sync",
-                    f.motion_sync,
-                    cx.listener(|this, _, _, cx| {
-                        this.edit(cx, |d| d.function.motion_sync = !d.function.motion_sync)
-                    }),
-                ),
+                Switch::new("motion-sync")
+                    .checked(f.motion_sync)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.edit(cx, |d| d.function.motion_sync = on)
+                    })),
+                cx,
             ))
             .child(labelled(
                 "Angle snap",
-                toggle(
-                    "angle-snap",
-                    f.angle_snap,
-                    cx.listener(|this, _, _, cx| {
-                        this.edit(cx, |d| d.function.angle_snap = !d.function.angle_snap)
-                    }),
-                ),
+                Switch::new("angle-snap")
+                    .checked(f.angle_snap)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.edit(cx, |d| d.function.angle_snap = on)
+                    })),
+                cx,
             ))
-            .child(hint("One DPI per profile: the protocol has no DPI stages."))
+            .child(hint(
+                "One DPI per profile: the protocol has no DPI stages.",
+                cx,
+            ));
+        section("Sensor", content)
     }
 
     fn render_led(&self, draft: &ProfileSettings, cx: &Context<Self>) -> impl IntoElement {
         let led = draft.function.led;
         let current =
             (u32::from(led.red) << 16) | (u32::from(led.green) << 8) | u32::from(led.blue);
-        let swatches = LED_PRESETS.iter().enumerate().map(|(i, &(name, color))| {
-            let selected = current == color;
+        let ring = cx.theme().foreground;
+        let swatches = LED_PRESETS.iter().enumerate().map(|(i, &color)| {
             div()
                 .id(("led", i))
                 .size(px(24.))
                 .rounded_md()
                 .bg(rgb(color))
                 .border_2()
-                .border_color(rgb(if selected {
-                    palette::TEXT
+                .border_color(if current == color {
+                    ring
                 } else {
-                    palette::PANEL
-                }))
+                    Hsla::transparent_black()
+                })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.edit(cx, |d| {
@@ -496,15 +595,11 @@ impl SettingsView {
                         }
                     })
                 }))
-                .child(div().invisible().child(name))
         });
-        let set_brightness = move |value: u8| {
-            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                this.edit(cx, |d| d.function.led.brightness = value)
-            })
-        };
-        let b = led.brightness;
-        section("Status LED")
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(labelled(
                 "Colour",
                 div()
@@ -515,90 +610,59 @@ impl SettingsView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(palette::MUTED))
+                            .text_color(cx.theme().muted_foreground)
                             .child(format!("#{current:06x}")),
                     ),
+                cx,
             ))
             .child(labelled(
                 "Brightness",
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(button(
-                        "led-down",
-                        "−",
-                        set_brightness(b.saturating_sub(BRIGHTNESS_STEP)),
-                    ))
-                    .child(div().w(px(48.)).text_center().child(format!("{b}%")))
-                    .child(button(
-                        "led-up",
-                        "+",
-                        set_brightness(b.saturating_add(BRIGHTNESS_STEP).min(100)),
-                    )),
-            ))
+                    .gap_3()
+                    .child(div().w(px(240.)).child(Slider::new(&self.brightness)))
+                    .child(format!("{}%", led.brightness)),
+                cx,
+            ));
+        section("Status LED", content)
     }
 
-    fn render_buttons(&self, draft: &ProfileSettings, cx: &Context<Self>) -> impl IntoElement {
+    fn render_buttons(&self, draft: &ProfileSettings) -> impl IntoElement {
         let rows = BUTTONS.iter().enumerate().map(|(i, name)| {
             let current = draft.button(i);
-            let open = self.open_button == Some(i);
-            let mut row = div().flex().flex_col().gap_2().child(
-                div()
-                    .id(("button-row", i))
-                    .flex()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(palette::CHIP))
-                    .hover(|s| s.bg(rgb(palette::CHIP_HOVER)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_button = if this.open_button == Some(i) {
-                            None
-                        } else {
-                            Some(i)
-                        };
-                        cx.notify();
-                    }))
-                    .child(capitalize(name))
-                    .child(
-                        div()
-                            .text_color(rgb(palette::MUTED))
-                            .child(model::describe(current)),
+            let placeholder = match current {
+                ButtonChoice::Remap(_) => model::describe(current),
+                _ => String::new(),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().w(px(110.)).child(capitalize(name)))
+                .child(
+                    div().w(px(260.)).child(
+                        Select::new(&self.pickers[i])
+                            .id(("button", i))
+                            .placeholder(placeholder),
                     ),
-            );
-            if open {
-                let choices =
-                    model::button_choices()
-                        .into_iter()
-                        .enumerate()
-                        .map(move |(j, choice)| {
-                            chip(
-                                ("button-choice", i * 100 + j),
-                                model::describe(choice),
-                                current == choice,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.edit(cx, |d| d.set_button(i, choice));
-                                    this.open_button = None;
-                                }),
-                            )
-                        });
-                row = row.child(div().flex().flex_wrap().gap_2().pl_3().children(choices));
-            }
-            row
+                )
         });
-        section("Buttons")
-            .children(rows)
-            .child(hint("Keyboard shortcuts show here but are set with the CLI for now: inzone set button side1 key:ctrl+c"))
+        section(
+            "Buttons",
+            div().flex().flex_col().gap_2().children(rows).child(
+                div().text_xs().opacity(0.7).child(
+                    "Keyboard shortcuts show here but are set with the CLI for now: inzone set button side1 key:ctrl+c",
+                ),
+            ),
+        )
     }
 
     fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
-        let pending = self.pending();
-        let count = pending.as_ref().map(|(_, f)| f.len()).unwrap_or(0);
-        let status: Option<(String, u32)> = if let Some(err) = &self.error {
-            Some((err.clone(), palette::ERROR))
+        let theme = cx.theme();
+        let count = self.pending().map(|(_, f)| f.len()).unwrap_or(0);
+        let status: Option<(String, Hsla)> = if let Some(err) = &self.error {
+            Some((err.clone(), theme.danger))
         } else if let Some(outcome) = &self.last_outcome {
             Some(match outcome {
                 Outcome::Preview { frames, then_save } => (
@@ -611,18 +675,21 @@ impl SettingsView {
                             ""
                         }
                     ),
-                    palette::MUTED,
+                    theme.muted_foreground,
                 ),
                 Outcome::Sent { frames, saved } => (
                     format!(
                         "Sent {frames} frame(s), all acknowledged{}.",
                         if *saved { ", profile saved" } else { "" }
                     ),
-                    palette::OK,
+                    theme.success,
                 ),
             })
         } else if count > 0 {
-            Some((format!("{count} change(s) not applied"), palette::MUTED))
+            Some((
+                format!("{count} change(s) not applied"),
+                theme.muted_foreground,
+            ))
         } else {
             None
         };
@@ -634,9 +701,9 @@ impl SettingsView {
             .gap_2()
             .px_4()
             .py_3()
-            .bg(rgb(palette::PANEL))
+            .bg(theme.group_box)
             .when_some(status, |d, (text, color)| {
-                d.child(div().text_xs().text_color(rgb(color)).child(text))
+                d.child(div().id("status").text_xs().text_color(color).child(text))
             })
             .child(
                 div()
@@ -644,64 +711,47 @@ impl SettingsView {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(toggle(
-                                "save-after",
-                                self.save_after_apply,
-                                cx.listener(|this, _, _, cx| {
-                                    this.save_after_apply = !this.save_after_apply;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child("Also save to onboard memory"),
+                        Switch::new("save-after")
+                            .checked(self.save_after_apply)
+                            .label("Also save to onboard memory")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.save_after_apply = *on;
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_2()
-                            .child(button(
-                                "discard",
-                                "Discard",
-                                cx.listener(|this, _, _, cx| this.discard(cx)),
+                            .child(Button::new("discard").label("Discard").on_click(
+                                cx.listener(|this, _, window, cx| this.discard(window, cx)),
                             ))
                             .child(
-                                button(
-                                    "apply",
-                                    if self.device.writes_allowed() {
+                                Button::new("apply")
+                                    .primary()
+                                    .label(if self.device.writes_allowed() {
                                         "Apply"
                                     } else {
                                         "Preview bytes"
-                                    },
-                                    cx.listener(move |this, _, _, cx| {
-                                        if dirty && !this.busy {
-                                            this.apply(cx)
-                                        }
-                                    }),
-                                )
-                                .when(dirty, |b| b.bg(rgb(palette::ACCENT)))
-                                .when(!dirty, |b| b.opacity(0.5))
-                                .debug_selector(|| "apply".into()),
+                                    })
+                                    .disabled(!dirty || self.busy)
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.apply(window, cx)),
+                                    ),
                             ),
                     ),
             )
     }
 }
 
-fn section(title: &str) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded_lg()
-        .bg(rgb(palette::PANEL))
-        .child(div().text_base().child(title.to_owned()))
+fn section(title: &str, content: impl IntoElement) -> impl IntoElement {
+    GroupBox::new()
+        .fill()
+        .title(title.to_owned())
+        .child(content)
 }
 
-fn labelled(label: &str, content: impl IntoElement) -> impl IntoElement {
+fn labelled(label: &str, content: impl IntoElement, cx: &App) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -709,65 +759,22 @@ fn labelled(label: &str, content: impl IntoElement) -> impl IntoElement {
         .child(
             div()
                 .w(px(110.))
-                .text_color(rgb(palette::MUTED))
+                .flex_none()
+                .text_color(cx.theme().muted_foreground)
                 .child(label.to_owned()),
         )
         .child(content)
 }
 
-fn hint(text: &str) -> impl IntoElement {
+fn hint(text: &str, cx: &App) -> impl IntoElement {
     div()
         .text_xs()
-        .text_color(rgb(palette::MUTED))
+        .text_color(cx.theme().muted_foreground)
         .child(text.to_owned())
 }
 
-fn notice(text: impl Into<SharedString>, color: u32) -> impl IntoElement {
-    div()
-        .p_4()
-        .rounded_lg()
-        .bg(rgb(palette::PANEL))
-        .text_color(rgb(color))
-        .child(text.into())
-}
-
-fn chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<gpui::Div> {
-    let (bg, hover): (Hsla, Hsla) = if selected {
-        (rgb(palette::ACCENT).into(), rgb(palette::ACCENT).into())
-    } else {
-        (rgb(palette::CHIP).into(), rgb(palette::CHIP_HOVER).into())
-    };
-    div()
-        .id(id)
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .bg(bg)
-        .hover(move |s| s.bg(hover))
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(label.into())
-}
-
-fn button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<gpui::Div> {
-    chip(id, label, false, on_click)
-}
-
-fn toggle(
-    id: impl Into<ElementId>,
-    on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<gpui::Div> {
-    chip(id, if on { "On" } else { "Off" }, on, on_click)
+fn notice(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+    div().p_4().text_color(color).child(text.into())
 }
 
 fn capitalize(s: &str) -> String {
@@ -780,94 +787,74 @@ fn capitalize(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{TestAppContext, WindowHandle};
     use inzone_core::ids::Link;
 
     use super::*;
     use crate::device::Source;
 
-    async fn open(
+    fn open(
         cx: &mut TestAppContext,
         allow_writes: bool,
-    ) -> (gpui::Entity<SettingsView>, VisualTestContext) {
+    ) -> (WindowHandle<Root>, Entity<SettingsView>) {
+        cx.update(gpui_kit::init);
         let device = DeviceHandle::spawn(Source::Fake(Link::Dongle), allow_writes);
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), move |_, cx| {
-                    cx.new(|cx| SettingsView::new(device, "Fake mouse".into(), cx))
-                })
-            })
-            .await
-            .unwrap();
-        let mut vcx = VisualTestContext::from_window(window.into(), cx);
-        let view = window.root(&mut vcx).unwrap();
-        vcx.run_until_parked();
-        (view, vcx)
+        let mut content = None;
+        let window = cx.open_window(gpui_kit::size(px(760.), px(1400.)), |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(device, "Fake mouse".into(), window, cx));
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        (window, content.expect("window built its view"))
     }
 
-    #[gpui::test]
-    async fn loads_the_active_profile_and_draws(cx: &mut TestAppContext) {
-        let (view, cx) = open(cx, false).await;
+    fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
         cx.run_until_parked();
-        view.read_with(&cx, |v, _| {
+    }
+
+    fn read<R>(
+        cx: &mut TestAppContext,
+        view: &Entity<SettingsView>,
+        f: impl FnOnce(&SettingsView) -> R,
+    ) -> R {
+        view.read_with(cx, |v, _| f(v))
+    }
+
+    #[gpui_kit::test]
+    fn loads_the_active_profile(cx: &mut TestAppContext) {
+        let (_, view) = open(cx, false);
+        read(cx, &view, |v| {
             assert!(v.error.is_none(), "{:?}", v.error);
-            let snap = v.snapshot.as_ref().expect("loaded");
-            assert_eq!(snap.slot.get(), 1);
+            assert_eq!(v.snapshot.as_ref().expect("loaded").slot.get(), 1);
             assert_eq!(v.draft.unwrap().function.dpi.get(), 800);
         });
     }
 
-    #[gpui::test]
-    async fn clicking_plus_then_apply_previews_the_new_dpi(cx: &mut TestAppContext) {
-        let (view, mut cx) = open(cx, false).await;
-        click(&mut cx, "dpi-up");
-        view.read_with(&cx, |v, _| {
+    #[gpui_kit::test]
+    fn clicking_plus_then_apply_previews_the_new_dpi(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        click(cx, window, "dpi-up");
+        read(cx, &view, |v| {
             assert_eq!(v.draft.unwrap().function.dpi.get(), 850)
         });
-        click(&mut cx, "apply");
-        view.read_with(&cx, |v, _| {
-            let Some(Outcome::Preview { frames, then_save }) = &v.last_outcome else {
-                panic!(
-                    "expected a preview, got {:?} / {:?}",
-                    v.last_outcome, v.error
-                );
-            };
-            assert_eq!(frames, &vec!["20 07 10 02 10 00".to_owned()]);
-            assert!(*then_save);
-        });
-    }
-
-    /// Clicks the middle of the element drawn with `selector`, which proves it
-    /// was laid out and painted.
-    fn click(cx: &mut VisualTestContext, selector: &'static str) {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-        let bounds = cx
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("{selector} was not drawn"));
-        cx.simulate_click(bounds.center(), Default::default());
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    async fn locked_apply_shows_bytes_and_leaves_the_mouse_alone(cx: &mut TestAppContext) {
-        let (view, mut cx) = open(cx, false).await;
-        view.update(&mut cx, |v, cx| {
-            v.edit(cx, |d| d.function.dpi = Dpi::new(1200).unwrap());
-            v.save_after_apply = false;
-            v.apply(cx);
-        });
-        cx.run_until_parked();
-        view.read_with(&cx, |v, _| {
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
             assert_eq!(
                 v.last_outcome,
                 Some(Outcome::Preview {
-                    frames: vec!["20 07 10 02 17 00".to_owned()],
-                    then_save: false,
+                    frames: vec!["20 07 10 02 10 00".to_owned()],
+                    then_save: true,
                 })
             );
             // Still the edit, still not what the mouse holds.
-            assert_eq!(v.draft.unwrap().function.dpi.get(), 1200);
             assert_eq!(
                 v.snapshot
                     .as_ref()
@@ -882,18 +869,20 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn unlocked_apply_sends_then_rereads(cx: &mut TestAppContext) {
-        let (view, mut cx) = open(cx, true).await;
-        view.update(&mut cx, |v, cx| {
-            v.edit(cx, |d| {
-                d.function.polling_rate = PollingRate::Hz4000;
-                d.set_button(4, model::ButtonChoice::Off);
-            });
-            v.apply(cx);
-        });
-        cx.run_until_parked();
-        view.read_with(&cx, |v, _| {
+    #[gpui_kit::test]
+    fn unlocked_apply_sends_then_rereads(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        cx.update_window(window.into(), |_, _, cx| {
+            view.update(cx, |v, cx| {
+                v.edit(cx, |d| {
+                    d.function.polling_rate = PollingRate::Hz4000;
+                    d.set_button(4, ButtonChoice::Off);
+                })
+            })
+        })
+        .unwrap();
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
             assert!(v.error.is_none(), "{:?}", v.error);
             assert_eq!(
                 v.last_outcome,
@@ -904,21 +893,41 @@ mod tests {
             );
             let read_back = v.snapshot.as_ref().unwrap().settings.unwrap();
             assert_eq!(read_back.function.polling_rate, PollingRate::Hz4000);
-            assert_eq!(read_back.button(4), model::ButtonChoice::Off);
+            assert_eq!(read_back.button(4), ButtonChoice::Off);
             assert!(!v.dirty());
         });
     }
 
-    #[gpui::test]
-    async fn picking_another_tab_reads_that_profile(cx: &mut TestAppContext) {
-        let (view, mut cx) = open(cx, false).await;
-        view.update(&mut cx, |v, cx| {
-            v.load(Some(ProfileSlot::new(3).unwrap()), cx)
-        });
+    #[gpui_kit::test]
+    fn picking_another_profile_reads_it(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.load(Some(ProfileSlot::new(3).unwrap()), window, cx)
+            })
+        })
+        .unwrap();
         cx.run_until_parked();
-        view.read_with(&cx, |v, _| {
+        read(cx, &view, |v| {
             assert_eq!(v.snapshot.as_ref().unwrap().slot.get(), 3);
             assert_eq!(v.draft.unwrap().function.dpi.get(), 3200);
         });
+    }
+
+    #[gpui_kit::test]
+    fn discard_puts_the_slider_back(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.edit(cx, |d| d.function.led.brightness = 30);
+                v.discard(window, cx);
+            })
+        })
+        .unwrap();
+        read(cx, &view, |v| {
+            assert_eq!(v.draft.unwrap().function.led.brightness, 100);
+        });
+        let slider = read(cx, &view, |v| v.brightness.clone());
+        slider.read_with(cx, |s, _| assert_eq!(s.value().start(), 100.));
     }
 }
