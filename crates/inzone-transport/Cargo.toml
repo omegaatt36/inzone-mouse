@@ -1,0 +1,10 @@
+[package]
+name = "inzone-transport"
+description = "hidapi transport for the Sony INZONE Mouse-A."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+inzone-core.workspace = true
+hidapi.workspace = true
+thiserror.workspace = true

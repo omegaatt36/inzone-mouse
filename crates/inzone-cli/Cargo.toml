@@ -1,0 +1,15 @@
+[package]
+name = "inzone-cli"
+description = "Command line tool for the Sony INZONE Mouse-A."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "inzone"
+path = "src/main.rs"
+
+[dependencies]
+inzone-core.workspace = true
+inzone-transport.workspace = true
+clap.workspace = true
+anyhow.workspace = true
