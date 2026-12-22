@@ -1,16 +1,27 @@
-//! hidapi access to the mouse.
+//! Talking to the mouse.
+//!
+//! [`Mouse`] runs the request/answer protocol over a [`Port`]. Two ports
+//! exist: [`hid::HidPort`] for a real device through hidapi, and
+//! [`fake::FakeMouse`], which answers like the mouse so the CLI and tests run
+//! without hardware.
 //!
 //! The only request this crate can send is a get. Set commands exist in the
 //! protocol but stay out until the read path has been checked on a real
 //! mouse, because a wrong write changes the onboard profiles.
 
+pub mod fake;
+pub mod hid;
+
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hidapi::{HidApi, HidDevice, HidError};
+use hidapi::HidError;
 use inzone_core::frame::{Frame, FrameError, GetIndex, RejectedField, FRAME_LEN};
-use inzone_core::ids::{self, Link};
+use inzone_core::ids::Link;
+use inzone_core::read::{self, DecodeError};
 use thiserror::Error;
+
+pub use hid::{DeviceInfo, Hid};
 
 /// Gap before each request. Sony's web app waits 40 ms between packets to the
 /// mouse (5 ms for its keyboard); going faster has not been tested.
@@ -49,134 +60,54 @@ pub enum TransportError {
     Rejected(RejectedField),
     #[error("encode request: {0}")]
     Frame(#[from] FrameError),
+    #[error("decode answer: {0}")]
+    Decode(#[from] DecodeError),
 }
 
-/// One HID interface as the OS reports it. A single USB device usually shows
-/// up as several of these, one per top-level collection.
-#[derive(Debug, Clone)]
-pub struct DeviceInfo {
-    /// OS specific path, e.g. `/dev/hidraw3` on Linux.
-    pub path: String,
-    pub vid: u16,
-    pub pid: u16,
-    pub usage_page: u16,
-    pub usage: u16,
-    /// -1 when the OS does not expose it.
-    pub interface: i32,
-    pub manufacturer: Option<String>,
-    pub product: Option<String>,
-    pub link: Option<Link>,
+/// A channel that carries 64-byte frames to and from the mouse.
+pub trait Port {
+    /// Sends one frame as an output report.
+    fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), TransportError>;
+    /// Waits up to `timeout` for one input report. `None` means nothing came.
+    fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, TransportError>;
 }
 
-impl DeviceInfo {
-    pub fn is_sony(&self) -> bool {
-        self.vid == ids::SONY_VID
-    }
-
-    /// Vendor-defined usage pages are where the configuration reports live.
-    /// The web app picks the interface whose only collection has one input
-    /// and one output report; a vendor page is the closest thing hidapi
-    /// exposes without parsing the report descriptor.
-    pub fn is_vendor_page(&self) -> bool {
-        self.usage_page >= 0xff00
-    }
+pub struct Mouse<P> {
+    port: P,
+    path: String,
+    link: Option<Link>,
+    send_gap: Duration,
 }
 
-pub struct Hid {
-    api: HidApi,
-}
-
-impl Hid {
-    pub fn new() -> Result<Self, TransportError> {
-        HidApi::new()
-            .map(|api| Self { api })
-            .map_err(TransportError::Init)
+impl<P: Port> Mouse<P> {
+    pub fn new(port: P, path: impl Into<String>, link: Option<Link>) -> Self {
+        Self {
+            port,
+            path: path.into(),
+            link,
+            send_gap: SEND_GAP,
+        }
     }
 
-    /// Lists HID interfaces, sorted by path so output is stable between runs.
-    pub fn devices(&self) -> Vec<DeviceInfo> {
-        let mut out: Vec<DeviceInfo> = self
-            .api
-            .device_list()
-            .map(|d| DeviceInfo {
-                path: d.path().to_string_lossy().into_owned(),
-                vid: d.vendor_id(),
-                pid: d.product_id(),
-                usage_page: d.usage_page(),
-                usage: d.usage(),
-                interface: d.interface_number(),
-                manufacturer: d.manufacturer_string().map(str::to_owned),
-                product: d.product_string().map(str::to_owned),
-                link: ids::link_for(d.vendor_id(), d.product_id()),
-            })
-            .collect();
-        out.sort_by(|a, b| a.path.cmp(&b.path));
-        out
+    /// Sets the pause before each request. Only tests and the fake device
+    /// should go below the default.
+    pub fn with_send_gap(mut self, gap: Duration) -> Self {
+        self.send_gap = gap;
+        self
     }
 
-    fn open_path(&self, path: &str) -> Result<HidDevice, TransportError> {
-        let open_err = |source| TransportError::Open {
-            path: path.to_owned(),
-            source,
-        };
-        let c_path = std::ffi::CString::new(path).map_err(|_| {
-            open_err(HidError::HidApiError {
-                message: "path contains a NUL byte".to_owned(),
-            })
-        })?;
-        self.api.open_path(&c_path).map_err(open_err)
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
-    /// Reads the raw HID report descriptor. This sends nothing to the mouse.
-    pub fn report_descriptor(&self, path: &str) -> Result<Vec<u8>, TransportError> {
-        let dev = self.open_path(path)?;
-        let mut buf = [0u8; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
-        let len =
-            dev.get_report_descriptor(&mut buf)
-                .map_err(|source| TransportError::Descriptor {
-                    path: path.to_owned(),
-                    source,
-                })?;
-        Ok(buf[..len].to_vec())
+    pub fn link(&self) -> Option<Link> {
+        self.link
     }
 
-    /// Opens the mouse's configuration interface: the one at `path` if given,
-    /// otherwise the only Mouse-A interface on a vendor usage page.
-    pub fn open_mouse(&self, path: Option<&str>) -> Result<Mouse, TransportError> {
-        let info = match path {
-            Some(p) => self
-                .devices()
-                .into_iter()
-                .find(|d| d.path == p)
-                .ok_or(TransportError::NotFound)?,
-            None => {
-                let mut found: Vec<DeviceInfo> = self
-                    .devices()
-                    .into_iter()
-                    .filter(|d| d.link.is_some() && d.is_vendor_page())
-                    .collect();
-                match found.len() {
-                    0 => return Err(TransportError::NotFound),
-                    1 => found.remove(0),
-                    _ => {
-                        return Err(TransportError::Ambiguous(
-                            found.into_iter().map(|d| d.path).collect(),
-                        ))
-                    }
-                }
-            }
-        };
-        let dev = self.open_path(&info.path)?;
-        Ok(Mouse { dev, info })
+    pub fn port(&self) -> &P {
+        &self.port
     }
-}
 
-pub struct Mouse {
-    dev: HidDevice,
-    pub info: DeviceInfo,
-}
-
-impl Mouse {
     /// Sends one get request and returns its single answer's data.
     pub fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>, TransportError> {
         let mut frames = self.get_until(index, profile, |got| !got.is_empty())?;
@@ -194,17 +125,14 @@ impl Mouse {
     ) -> Result<Vec<Frame>, TransportError> {
         let request = Frame::get(index, profile);
         let encoded = request.encode()?;
-        // hidapi wants the report ID first; this device uses none, so 0.
-        let mut out = [0u8; FRAME_LEN + 1];
-        out[1..].copy_from_slice(&encoded);
 
         for _ in 0..ATTEMPTS {
-            thread::sleep(SEND_GAP);
-            self.dev.write(&out).map_err(TransportError::Write)?;
+            thread::sleep(self.send_gap);
+            self.port.write(&encoded)?;
             let mut got = Vec::new();
             let deadline = Instant::now() + ANSWER_TIMEOUT;
             while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                let Some(raw) = self.read_report(left)? else {
+                let Some(raw) = self.port.read(left)? else {
                     break;
                 };
                 // Skip anything that is not a valid frame, as the web app does.
@@ -226,16 +154,84 @@ impl Mouse {
         Err(TransportError::Timeout)
     }
 
-    /// Reads one input report, or `None` on timeout.
-    fn read_report(&self, timeout: Duration) -> Result<Option<Vec<u8>>, TransportError> {
-        let mut buf = [0u8; FRAME_LEN];
-        let ms = i32::try_from(timeout.as_millis())
-            .unwrap_or(i32::MAX)
-            .max(1);
-        let n = self
-            .dev
-            .read_timeout(&mut buf, ms)
-            .map_err(TransportError::Read)?;
-        Ok((n > 0).then(|| buf[..n].to_vec()))
+    /// Reads a profile name. The first answer (part 0) holds the length in
+    /// characters; the name follows in parts 1.. of up to 15 characters each.
+    pub fn profile_name(&self, profile: u8) -> Result<String, TransportError> {
+        let expected = |frames: &[Frame]| -> Option<usize> {
+            let head = frames.iter().find(|f| f.packet.part() == 0)?;
+            let len = usize::from(read::profile_name_len(&head.data).ok()?);
+            Some(1 + len.div_ceil(15))
+        };
+        let mut frames = self.get_until(GetIndex::ProfileName, profile, |got| {
+            expected(got).is_some_and(|want| got.len() >= want)
+        })?;
+        frames.sort_by_key(|f| f.packet.part());
+        let mut name = String::new();
+        for f in frames.iter().filter(|f| f.packet.part() > 0) {
+            name.push_str(&read::profile_name_chunk(&f.data)?);
+        }
+        Ok(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use inzone_core::frame::GetIndex;
+    use inzone_core::read::{self, BatteryLevel, Model};
+
+    use super::*;
+    use crate::fake::{FakeMouse, FakeState};
+
+    #[test]
+    fn reads_device_info_over_the_fake() {
+        let mouse = FakeMouse::mouse(Link::Dongle);
+        let info = read::device_info(&mouse.get(GetIndex::DeviceInformation, 0).unwrap()).unwrap();
+        assert_eq!(info.pid, inzone_core::ids::PID_DONGLE);
+        assert_eq!(info.firmware.to_string(), "1.2.3.4");
+        assert_eq!(info.model, Model::Standard);
+    }
+
+    #[test]
+    fn get_request_bytes_match_the_doc() {
+        let mouse = FakeMouse::mouse(Link::Wired);
+        mouse.get(GetIndex::ProfileFunction, 3).unwrap();
+        let sent = mouse.port().sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(&sent[0][..4], &[0xa0, 0x05, 0x30, 0x00]);
+    }
+
+    #[test]
+    fn skips_notifications_before_the_answer() {
+        let mut state = FakeState::new(Link::Dongle);
+        state.noisy = true;
+        state.battery = 3;
+        let mouse = FakeMouse::mouse_with(state);
+        let data = mouse.get(GetIndex::ProfileFunction, 2).unwrap();
+        assert_eq!(read::profile_function(&data).unwrap().dpi.get(), 1600);
+        assert_eq!(
+            read::battery(&mouse.get(GetIndex::Battery, 0).unwrap()).unwrap(),
+            BatteryLevel::High
+        );
+    }
+
+    #[test]
+    fn refusal_becomes_an_error() {
+        let mouse = FakeMouse::mouse(Link::Wired);
+        // Profile function needs a profile; 0 is refused.
+        let err = mouse.get(GetIndex::ProfileFunction, 0).unwrap_err();
+        assert!(matches!(
+            err,
+            TransportError::Rejected(RejectedField::Index)
+        ));
+    }
+
+    #[test]
+    fn profile_names_join_parts() {
+        let mouse = FakeMouse::mouse(Link::Wired);
+        assert_eq!(mouse.profile_name(1).unwrap(), "Fake 800");
+        assert_eq!(mouse.profile_name(4).unwrap(), "");
+        let long = mouse.profile_name(3).unwrap();
+        assert_eq!(long, "日本語の名前はとても長いので二つに分かれます");
+        assert!(long.chars().count() > 15);
     }
 }

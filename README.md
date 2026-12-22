@@ -15,7 +15,7 @@ on a real mouse. The protocol is in [docs/protocol.md](docs/protocol.md).
 | crate | role |
 |---|---|
 | `inzone-core` | frame layout, value types, decoders. No IO, unit tested. |
-| `inzone-transport` | hidapi: find the mouse, send get requests, read answers. |
+| `inzone-transport` | request/answer over a `Port`: hidapi for real devices, `FakeMouse` for tests and `--fake`. |
 | `inzone-cli` | the `inzone` binary. |
 
 ## Build
@@ -39,6 +39,11 @@ inzone get                  # DPI, polling rate, lift-off, LED, buttons
 inzone get --profile 2
 inzone capture inzone-capture.jsonl --diff
 ```
+
+Add `--fake wired` or `--fake dongle` to `info` or `get` to run against a
+simulated mouse. It answers the way `docs/protocol.md` describes, so it shows
+the CLI works end to end without hardware, but not that the doc matches the
+real mouse.
 
 `capture` reads logs from `tools/webhid-logger.js`, a snippet to paste into the
 DevTools console of INZONE Hub for web that records every HID report.
