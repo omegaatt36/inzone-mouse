@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use inzone_core::capture;
-use inzone_core::frame::{Frame, GetIndex};
+use inzone_core::frame::GetIndex;
 use inzone_core::ids::Link;
 use inzone_core::read::{self, ButtonMode, KeyAction, BUTTONS};
 use inzone_core::settings::ProfileSlot;
-use inzone_transport::{DeviceInfo, Hid, Mouse};
+use inzone_transport::fake::FakeMouse;
+use inzone_transport::{DeviceInfo, Hid, Mouse, Port};
 
 /// Read the settings of a Sony INZONE Mouse-A without a browser.
 ///
@@ -17,8 +18,27 @@ use inzone_transport::{DeviceInfo, Hid, Mouse};
 #[derive(Parser)]
 #[command(name = "inzone", version)]
 struct Cli {
+    /// Talk to a simulated mouse instead of real hardware. It answers the way
+    /// docs/protocol.md says the mouse does.
+    #[arg(long, global = true, value_name = "LINK")]
+    fake: Option<FakeLink>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum FakeLink {
+    Wired,
+    Dongle,
+}
+
+impl From<FakeLink> for Link {
+    fn from(l: FakeLink) -> Self {
+        match l {
+            FakeLink::Wired => Link::Wired,
+            FakeLink::Dongle => Link::Dongle,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -57,12 +77,52 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    match cli.command {
         Command::List { all } => list(all),
         Command::Descriptor { path } => descriptor(&path),
-        Command::Info { path } => info(path.as_deref()),
-        Command::Get { profile, path } => get(profile, path.as_deref()),
+        Command::Info { path } => with_mouse(cli.fake, path.as_deref(), |m| info(m)),
+        Command::Get { profile, path } => {
+            let requested = profile.map(ProfileSlot::new).transpose()?;
+            with_mouse(cli.fake, path.as_deref(), |m| get(m, requested))
+        }
         Command::Capture { file, diff } => summarize_capture(&file, diff),
+    }
+}
+
+/// Runs `f` against the fake when asked, otherwise against the real mouse.
+/// Generic over the port so both paths share every line of command code.
+fn with_mouse(
+    fake: Option<FakeLink>,
+    path: Option<&str>,
+    f: impl FnOnce(&dyn Device) -> Result<()>,
+) -> Result<()> {
+    match fake {
+        Some(link) => f(&FakeMouse::mouse(link.into())),
+        None => f(&Hid::new()?.open_mouse(path)?),
+    }
+}
+
+/// The calls the commands need, so they can take either kind of mouse.
+trait Device {
+    fn path(&self) -> &str;
+    fn link(&self) -> Option<Link>;
+    fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>>;
+    fn profile_name(&self, profile: u8) -> Result<String>;
+}
+
+impl<P: Port> Device for Mouse<P> {
+    fn path(&self) -> &str {
+        Mouse::path(self)
+    }
+    fn link(&self) -> Option<Link> {
+        Mouse::link(self)
+    }
+    fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>> {
+        Ok(Mouse::get(self, index, profile)?)
+    }
+    fn profile_name(&self, profile: u8) -> Result<String> {
+        Ok(Mouse::profile_name(self, profile)?)
     }
 }
 
@@ -104,10 +164,8 @@ fn descriptor(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn info(path: Option<&str>) -> Result<()> {
-    let hid = Hid::new()?;
-    let mouse = hid.open_mouse(path)?;
-    println!("interface      {}", mouse.info.path);
+fn info(mouse: &dyn Device) -> Result<()> {
+    println!("interface      {}", mouse.path());
 
     let dev = read::device_info(&mouse.get(GetIndex::DeviceInformation, 0)?)?;
     println!("model          {:?}", dev.model);
@@ -119,7 +177,7 @@ fn info(path: Option<&str>) -> Result<()> {
     );
     println!("active profile {}", dev.current_profile);
 
-    if mouse.info.link == Some(Link::Dongle) {
+    if mouse.link() == Some(Link::Dongle) {
         let linked = read::wireless_connected(&mouse.get(GetIndex::WirelessStatus, 0)?)?;
         println!(
             "wireless       {}",
@@ -144,7 +202,7 @@ fn info(path: Option<&str>) -> Result<()> {
 
     let enabled = read::profile_enable(&mouse.get(GetIndex::ProfileEnable, 0)?)?;
     for slot in ProfileSlot::all() {
-        let name = profile_name(&mouse, slot.get())?;
+        let name = mouse.profile_name(slot.get())?;
         let on = enabled[usize::from(slot.get() - 1)];
         println!(
             "profile {}      {}{}",
@@ -156,29 +214,7 @@ fn info(path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Reads a profile name. The first answer (part 0) holds the length in
-/// characters; the name follows in parts 1.. of up to 15 characters each.
-fn profile_name(mouse: &Mouse, profile: u8) -> Result<String> {
-    let expected = |frames: &[Frame]| -> Option<usize> {
-        let head = frames.iter().find(|f| f.packet.part() == 0)?;
-        let len = usize::from(read::profile_name_len(&head.data).ok()?);
-        Some(1 + len.div_ceil(15))
-    };
-    let mut frames = mouse.get_until(GetIndex::ProfileName, profile, |got| {
-        expected(got).is_some_and(|want| got.len() >= want)
-    })?;
-    frames.sort_by_key(|f| f.packet.part());
-    let mut name = String::new();
-    for f in frames.iter().filter(|f| f.packet.part() > 0) {
-        name.push_str(&read::profile_name_chunk(&f.data)?);
-    }
-    Ok(name)
-}
-
-fn get(profile: Option<u32>, path: Option<&str>) -> Result<()> {
-    let requested = profile.map(ProfileSlot::new).transpose()?;
-    let hid = Hid::new()?;
-    let mouse = hid.open_mouse(path)?;
+fn get(mouse: &dyn Device, requested: Option<ProfileSlot>) -> Result<()> {
     let slot = match requested {
         Some(slot) => slot,
         None => {
