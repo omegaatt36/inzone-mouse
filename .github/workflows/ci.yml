@@ -10,11 +10,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install hidapi build deps
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+      - name: Install build deps (hidapi, GPUI) and Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
+            xvfb x11-utils mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
+      - name: Open the GUI window on a virtual display
+        run: |
+          cargo build -p inzone-gui
+          xvfb-run -a -s "-screen 0 1024x900x24" tools/gui-smoke.sh

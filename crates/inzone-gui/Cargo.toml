@@ -1,0 +1,21 @@
+[package]
+name = "inzone-gui"
+description = "Desktop settings app for the Sony INZONE Mouse-A, built on GPUI."
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+
+[[bin]]
+name = "inzone-gui"
+path = "src/main.rs"
+
+[dependencies]
+inzone-core.workspace = true
+inzone-transport.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

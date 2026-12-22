@@ -4,8 +4,7 @@ Read (and later change) the settings of a Sony INZONE Mouse-A without Chrome.
 
 Sony's own tool is a WebHID page that only runs in Chromium browsers. This is
 a Rust CLI that speaks the same HID protocol through hidapi, so it works on
-Linux, macOS and Windows. A GPUI desktop app on top of the same core crate is
-planned.
+Linux, macOS and Windows, plus a GPUI desktop app on top of the same crates.
 
 **Status:** reads and writes are implemented, but nothing has been checked on a
 real mouse yet. Write commands print the frames they would send unless you add
@@ -18,13 +17,20 @@ real mouse yet. Write commands print the frames they would send unless you add
 | `inzone-core` | frame layout, value types, decoders. No IO, unit tested. |
 | `inzone-transport` | request/answer over a `Port`: hidapi for real devices, `FakeMouse` for tests and `--fake`. |
 | `inzone-cli` | the `inzone` binary. |
+| `inzone-gui` | the `inzone-gui` desktop app (GPUI). |
 
 ## Build
 
 ```sh
 # Linux needs libudev headers for hidapi
 sudo apt install libudev-dev
-cargo build --release
+cargo build --release -p inzone-cli
+
+# The GUI also needs these on Linux, and the latest stable Rust (GPUI
+# follows it):
+sudo apt install pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+  libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libvulkan-dev
+cargo build --release -p inzone-gui
 ```
 
 On Linux, install `packaging/linux/70-inzone-mouse.rules` so your user can
@@ -63,3 +69,27 @@ real mouse.
 
 `capture` reads logs from `tools/webhid-logger.js`, a snippet to paste into the
 DevTools console of INZONE Hub for web that records every HID report.
+
+## Desktop app
+
+```sh
+inzone-gui --fake wired          # simulated mouse on the cable
+inzone-gui --fake dongle         # simulated mouse through the dongle
+inzone-gui                       # the real mouse
+inzone-gui --allow-write         # let Apply send to the mouse
+```
+
+It shows battery and firmware, the four profiles, and for the selected
+profile the DPI, polling rate, lift-off, motion sync, angle snap, status LED
+and the five buttons. Edits stay in the window until you press Apply. Writes
+follow the same rule as the CLI: without `--allow-write`, Apply only shows the
+frames it would send. With "Also save to onboard memory" on, Apply then writes
+the profile the way `inzone set --save` does. Keyboard shortcuts on buttons are
+shown but still set with the CLI.
+
+The protocol has one DPI value per profile, not a list of DPI stages, so the
+window shows one DPI for the selected profile.
+
+GPUI is pinned to an exact version (`=0.3.0`) because it is pre-1.0 and
+changes its API between minor releases. Upgrading is a deliberate change to
+the workspace `Cargo.toml`, not something `cargo update` does by itself.
