@@ -1,0 +1,4 @@
+# Lets the logged-in user open the INZONE Mouse-A hidraw nodes without sudo.
+# Install: sudo cp 70-inzone-mouse.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0fae", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0faf", TAG+="uaccess"

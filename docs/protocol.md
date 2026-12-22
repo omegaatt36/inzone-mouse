@@ -1,0 +1,205 @@
+# INZONE Mouse-A HID protocol
+
+This describes how Sony's INZONE Hub for web (inzone-hub-for-web.sony.net)
+talks to the INZONE Mouse-A over WebHID, written from reading the site's
+JavaScript on 2026-12-22. No Sony code is copied here.
+
+Every statement below is one of:
+
+- **Seen**: the web app's code does exactly this.
+- **Inferred**: a reading of the code or the UI that has not been checked on a device.
+- **Unknown**: not covered by the web app.
+
+Nothing here has been checked against a real mouse yet.
+
+## Devices
+
+| What | VID | PID | Status |
+|---|---|---|---|
+| Mouse-A on USB-C cable | `054c` | `0fae` | Seen |
+| Mouse-A 2.4 GHz dongle (YY2994) | `054c` | `0faf` | Seen |
+| INZONE KBD-H75 keyboard | `054c` | `0fb0` | Seen, out of scope |
+
+The web app requests all three IDs and then keeps the HID interface whose
+single top-level collection has exactly one input report and one output
+report (Seen). Its usage page is not in the code; it is probably a vendor page
+(`0xFF00` or above) (Inferred). `inzone list` and `inzone descriptor` show
+which interface it is on a real system.
+
+## Transport
+
+- Requests are 64-byte **output reports with report ID 0** (no report ID)
+  (Seen).
+- Answers come back as 64-byte **input reports** (Seen). Feature reports are
+  not used.
+- One request at a time. The app waits 40 ms before each packet to the mouse,
+  gives up on an answer after 1 s, and resends up to 3 times (Seen).
+- An input report is the answer when its command and index bytes match the
+  request; anything else is ignored, except notifications (Seen).
+
+## Frame
+
+```
+offset  size  field
+0       1     command
+1       1     index      (which value, see tables below)
+2       1     packet     high nibble: profile 1..4, or 0 for device-wide
+                         low nibble: part number in a multi-part message
+3       1     data_len   0..60
+4       60    data       zero padded
+```
+
+| command | value | direction |
+|---|---|---|
+| get | `0xA0` | host -> mouse, answer carries the data |
+| set | `0x20` | host -> mouse, answer is an ack |
+| notification | `0x99` | mouse -> host, unsolicited |
+
+All Seen.
+
+### Ack and refusal
+
+- Accepted set: answer data is `EC AC` (`data_len` 2) (Seen).
+- Refused request: answer data is `EC FA <code>` (`data_len` 3) (Seen).
+  `<code>`: 0 command, 1 key, 2 index, 3 length, 4 data (Seen; the names are
+  Sony's, the meaning of "key" is Unknown).
+
+## Get requests (command `0xA0`)
+
+A get carries no data (`data_len` 0). Per-profile reads put the profile in the
+packet high nibble.
+
+| index | name | profile? | answer data | Status |
+|---|---|---|---|---|
+| 0 | device information | no | 18 bytes, below | Seen |
+| 1 | profile enable | no | 1 byte bitmask, bit 0 = profile 1 | Seen |
+| 2 | profile name | yes | multi-part, below | Seen |
+| 3 | wireless status | no | `CC` connected, `DD` not connected | Seen |
+| 4 | battery | no | 0 low, 1 moderate, 2 good, 3 high (UI: 20/50/70/100 %) | Seen |
+| 5 | profile function | yes | 10 bytes, below | Seen |
+| 6 | button remap targets | yes | 15 bytes, 3 per button | Seen |
+| 7 | button modes | yes | 5 bytes, 1 per button | Seen |
+| 8 | button factory defaults | yes | 15 bytes, same layout as 6 | Seen |
+| 9 | charge status | no | 0 not charging, 1 charging | Seen |
+
+Wireless status only makes sense through the dongle (Inferred: the UI only
+uses it when not on the cable).
+
+### Device information (get 0)
+
+```
+0..2   PID, little endian
+2..4   VID, little endian
+4..8   mouse firmware
+8..12  USB dongle firmware
+12..16 RF dongle firmware
+16     active profile 1..4
+17     model: 0 standard, 1 Fnatic edition
+```
+
+Firmware versions print as the four bytes in reverse order, each in hex,
+joined by dots (Seen). The UI labels model 1 as the "FNATIC model" (Seen).
+
+### Profile function (get 5)
+
+```
+0     polling rate: 0=500 1=1000 2=2000 3=4000 4=8000 Hz
+1     angle snap (Sony code: sensorSnap) 0/1
+2     lift-off distance: 0 short, 1 middle, 2 long
+3..5  DPI: (dpi / 50) - 1, little endian u16; DPI is 100..30000 in steps of 50
+5     motion sync 0/1
+6     LED brightness 0..100 (Sony code: alpha)
+7..10 LED red, green, blue
+```
+
+All Seen. The UI offers every polling rate in both modes; Sony's spec page
+says the cable is limited to 1000 Hz (Inferred: the mouse caps it itself).
+
+### Buttons (get 6, 7, 8)
+
+Button order everywhere: left, right, middle, side1, side2 (Seen). The mouse
+has six buttons; the sixth is not remappable in the web app (Inferred from
+the UI only listing five).
+
+Mode byte (get 7): `FF` default, `00` off, `40` remapped (Seen).
+
+Remap target, 3 bytes (get 6 and 8):
+
+| byte 0 | meaning | bytes 1..3 |
+|---|---|---|
+| `FF` | none | `FF FF` |
+| `00` | mouse button | button 1..5, `FF` |
+| `01` | keyboard key | modifier bitmask (bit 0 LCtrl, 1 LShift, 2 LAlt, 3 LGUI, 4 RCtrl, 5 RShift, 6 RAlt, 7 RGUI), HID keyboard usage |
+| `02` | media key | HID consumer usage, little endian (`CD` play/pause, `B7` stop, `B6` previous, `B5` next, `E2` mute, `EA` volume down, `E9` volume up) |
+
+All Seen.
+
+### Profile name (get 2)
+
+The mouse answers one request with several input reports (Seen):
+
+- part 0: `data_len` 1, data[0] = name length in characters (max 64).
+- parts 1..5: up to 15 characters each; `data_len` counts characters and each
+  character sits in its own 4-byte slot as UTF-8, zero padded.
+
+## Notifications (command `0x99`)
+
+| index | meaning | data |
+|---|---|---|
+| 0 | active profile changed | 1 byte, 1..4 |
+| 1 | wireless status changed | 1 byte, non-zero = connected |
+| 2 | charge status changed | as get 9 |
+| 3 | battery changed | as get 4 |
+
+All Seen.
+
+## Set commands (command `0x20`), not implemented yet
+
+Listed so the write side can be built later. Each answer is the `EC AC` ack.
+
+| index | name | data | Status |
+|---|---|---|---|
+| 0 | switch active profile | 1 byte, 1..4 (packet nibble 0) | Seen |
+| 1 | enable profiles | 1 byte bitmask | Seen |
+| 2 | profile name | part 0: length; parts 1..: 15 chars each, 4 bytes per char | Seen |
+| 3 | lift-off | 1 byte | Seen |
+| 4 | dongle pairing | ? | Unknown: in the index table, never sent by the app |
+| 5 | LED | 4 bytes: brightness, R, G, B | Seen |
+| 6 | angle snap | 1 byte | Seen |
+| 7 | DPI | 2 bytes, same encoding as above | Seen |
+| 8 | motion sync | 1 byte | Seen |
+| 9 | one button | 7 bytes: button 1..5, mode, 0, 0, then the 3-byte target | Seen |
+| 16 (`0x10`) | polling rate | 1 byte code | Seen |
+| 80 (`0x50`) | save profile | 3 parts, below | Seen |
+| 110 (`0x6E`) | firmware update | ? | Unknown: in the index table, never sent by the app |
+
+Per-profile sets put the profile in the packet high nibble (Seen).
+
+The web app sends the single-value sets (3, 5..9, 16) while the user moves a
+control, and sends **save profile** when the user presses Save (Seen). So the
+single sets most likely change the live setting and save profile writes it to
+onboard memory (Inferred).
+
+Save profile is three packets with part numbers 0, 1, 2 (Seen):
+
+- part 0: the 10-byte profile function block
+- part 1: the 5 button mode bytes
+- part 2: the 15 bytes of button remap targets
+
+### Commands the CLI must never send
+
+- `0x6E` firmware update and `0x04` dongle pairing: the web app has no code
+  for them, so their payloads are unknown and a wrong one could brick the
+  mouse or unpair the dongle. Firmware updates stay with Sony's tools.
+- Any index not in the tables above.
+
+## Gaps to fill on a real device
+
+1. Which interface (usage page / usage) carries these reports on Linux, macOS
+   and Windows: `inzone list` and `inzone descriptor <path>`.
+2. That get answers really look as described: `inzone info`, `inzone get`.
+3. Whether single sets persist across a power cycle without save profile.
+4. Whether the cable really caps the polling rate at 1000 Hz.
+
+For 3 and 4, capture the web app with `tools/webhid-logger.js` while changing
+one control at a time, then compare with `inzone capture <file> --diff`.

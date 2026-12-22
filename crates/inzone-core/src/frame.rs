@@ -1,0 +1,286 @@
+//! The 64-byte frame every request and response uses.
+//!
+//! Layout: `[command, index, packet, data_len, data[0..60]]`. The frame goes
+//! out as an output report without a report ID and comes back as an input
+//! report of the same shape.
+
+use thiserror::Error;
+
+pub const FRAME_LEN: usize = 64;
+pub const MAX_DATA_LEN: usize = 60;
+
+/// Response data that means the command was accepted.
+const ACK: [u8; 2] = [0xec, 0xac];
+/// First two response bytes that mean the command was refused; the third byte
+/// says which field was wrong.
+const NAK_PREFIX: [u8; 2] = [0xec, 0xfa];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Get = 0xa0,
+    Set = 0x20,
+    /// Sent by the mouse on its own, never by the host.
+    Notification = 0x99,
+}
+
+impl Command {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0xa0 => Some(Self::Get),
+            0x20 => Some(Self::Set),
+            0x99 => Some(Self::Notification),
+            _ => None,
+        }
+    }
+}
+
+/// `index` values for `Command::Get`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GetIndex {
+    DeviceInformation = 0,
+    ProfileEnable = 1,
+    ProfileName = 2,
+    WirelessStatus = 3,
+    Battery = 4,
+    ProfileFunction = 5,
+    ButtonsRedefinedKey = 6,
+    ButtonsType = 7,
+    ButtonsDefault = 8,
+    ChargeStatus = 9,
+}
+
+/// `index` values for `Command::Notification`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyIndex {
+    CurrentProfile = 0,
+    WirelessStatus = 1,
+    ChargeStatus = 2,
+    Battery = 3,
+}
+
+impl NotifyIndex {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::CurrentProfile),
+            1 => Some(Self::WirelessStatus),
+            2 => Some(Self::ChargeStatus),
+            3 => Some(Self::Battery),
+            _ => None,
+        }
+    }
+}
+
+/// Which field of a request the mouse refused, from the third byte of a NAK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectedField {
+    Command,
+    Key,
+    Index,
+    Length,
+    Data,
+    Other(u8),
+}
+
+impl From<u8> for RejectedField {
+    fn from(b: u8) -> Self {
+        match b {
+            0 => Self::Command,
+            1 => Self::Key,
+            2 => Self::Index,
+            3 => Self::Length,
+            4 => Self::Data,
+            other => Self::Other(other),
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FrameError {
+    #[error("frame is {0} bytes, want {FRAME_LEN}")]
+    BadLength(usize),
+    #[error("unknown command byte {0:#04x}")]
+    UnknownCommand(u8),
+    #[error("data length {0} is over {MAX_DATA_LEN}")]
+    DataTooLong(usize),
+}
+
+/// The `packet` byte: high nibble is a profile slot (0 when the command is not
+/// about one profile), low nibble numbers the parts of a multi-packet message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Packet(pub u8);
+
+impl Packet {
+    pub fn new(profile: u8, part: u8) -> Self {
+        Self(((profile & 0x0f) << 4) | (part & 0x0f))
+    }
+
+    pub fn profile(self) -> u8 {
+        self.0 >> 4
+    }
+
+    pub fn part(self) -> u8 {
+        self.0 & 0x0f
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub command: u8,
+    pub index: u8,
+    pub packet: Packet,
+    /// Only the first `data_len` bytes are meaningful.
+    pub data: Vec<u8>,
+}
+
+impl Frame {
+    /// A get request. Get requests carry no data; `profile` is 0 for
+    /// device-wide reads and 1 to 4 for per-profile reads.
+    pub fn get(index: GetIndex, profile: u8) -> Self {
+        Self {
+            command: Command::Get as u8,
+            index: index as u8,
+            packet: Packet::new(profile, 0),
+            data: Vec::new(),
+        }
+    }
+
+    pub fn encode(&self) -> Result<[u8; FRAME_LEN], FrameError> {
+        if self.data.len() > MAX_DATA_LEN {
+            return Err(FrameError::DataTooLong(self.data.len()));
+        }
+        let mut out = [0u8; FRAME_LEN];
+        out[0] = self.command;
+        out[1] = self.index;
+        out[2] = self.packet.0;
+        out[3] = self.data.len() as u8;
+        out[4..4 + self.data.len()].copy_from_slice(&self.data);
+        Ok(out)
+    }
+
+    /// Parses an input report. Trailing padding past `data_len` is dropped.
+    pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
+        if bytes.len() != FRAME_LEN {
+            return Err(FrameError::BadLength(bytes.len()));
+        }
+        if Command::from_byte(bytes[0]).is_none() {
+            return Err(FrameError::UnknownCommand(bytes[0]));
+        }
+        let len = bytes[3] as usize;
+        if len > MAX_DATA_LEN {
+            return Err(FrameError::DataTooLong(len));
+        }
+        Ok(Self {
+            command: bytes[0],
+            index: bytes[1],
+            packet: Packet(bytes[2]),
+            data: bytes[4..4 + len].to_vec(),
+        })
+    }
+
+    pub fn is_notification(&self) -> bool {
+        self.command == Command::Notification as u8
+    }
+
+    pub fn is_ack(&self) -> bool {
+        self.data == ACK
+    }
+
+    /// Returns the refused field when this frame is a NAK.
+    pub fn rejection(&self) -> Option<RejectedField> {
+        match self.data.as_slice() {
+            [a, b, code] if [*a, *b] == NAK_PREFIX => Some(RejectedField::from(*code)),
+            _ => None,
+        }
+    }
+
+    /// Whether this frame answers `request`. The mouse echoes command and index.
+    pub fn answers(&self, request: &Frame) -> bool {
+        !self.is_notification() && self.command == request.command && self.index == request.index
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_request_encodes_header_and_zero_padding() {
+        let bytes = Frame::get(GetIndex::ProfileFunction, 2).encode().unwrap();
+        assert_eq!(&bytes[..4], &[0xa0, 0x05, 0x20, 0x00]);
+        assert!(bytes[4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn decode_round_trips_and_trims_padding() {
+        let mut raw = [0u8; FRAME_LEN];
+        raw[..7].copy_from_slice(&[0xa0, 0x04, 0x00, 0x01, 0x03, 0xff, 0xff]);
+        let f = Frame::decode(&raw).unwrap();
+        assert_eq!(f.index, 4);
+        assert_eq!(f.data, vec![0x03]);
+    }
+
+    #[test]
+    fn decode_rejects_bad_input() {
+        assert_eq!(Frame::decode(&[0; 10]), Err(FrameError::BadLength(10)));
+        let mut raw = [0u8; FRAME_LEN];
+        raw[0] = 0x11;
+        assert_eq!(Frame::decode(&raw), Err(FrameError::UnknownCommand(0x11)));
+        raw[0] = 0xa0;
+        raw[3] = 61;
+        assert_eq!(Frame::decode(&raw), Err(FrameError::DataTooLong(61)));
+    }
+
+    #[test]
+    fn ack_and_nak() {
+        let ack = Frame {
+            command: 0x20,
+            index: 7,
+            packet: Packet(0x10),
+            data: vec![0xec, 0xac],
+        };
+        assert!(ack.is_ack());
+        assert_eq!(ack.rejection(), None);
+
+        let nak = Frame {
+            command: 0x20,
+            index: 7,
+            packet: Packet(0x10),
+            data: vec![0xec, 0xfa, 4],
+        };
+        assert!(!nak.is_ack());
+        assert_eq!(nak.rejection(), Some(RejectedField::Data));
+    }
+
+    #[test]
+    fn packet_nibbles() {
+        let p = Packet::new(3, 2);
+        assert_eq!(p.0, 0x32);
+        assert_eq!((p.profile(), p.part()), (3, 2));
+    }
+
+    #[test]
+    fn answers_matches_command_and_index_only() {
+        let req = Frame::get(GetIndex::Battery, 0);
+        let resp = Frame {
+            command: 0xa0,
+            index: 4,
+            packet: Packet(0),
+            data: vec![2],
+        };
+        let other = Frame {
+            command: 0xa0,
+            index: 5,
+            packet: Packet(0),
+            data: vec![],
+        };
+        let notify = Frame {
+            command: 0x99,
+            index: 4,
+            packet: Packet(0),
+            data: vec![2],
+        };
+        assert!(resp.answers(&req));
+        assert!(!other.answers(&req));
+        assert!(!notify.answers(&req));
+    }
+}
