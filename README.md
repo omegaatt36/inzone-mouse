@@ -17,7 +17,7 @@ real mouse yet. Write commands print the frames they would send unless you add
 | `inzone-core` | frame layout, value types, decoders. No IO, unit tested. |
 | `inzone-transport` | request/answer over a `Port`: hidapi for real devices, `FakeMouse` for tests and `--fake`. |
 | `inzone-cli` | the `inzone` binary. |
-| `inzone-gui` | the `inzone-gui` desktop app (GPUI). |
+| `inzone-gui` | the `inzone-gui` desktop app (GPUI with GPUI Kit components). |
 
 ## Build
 
@@ -90,6 +90,9 @@ shown but still set with the CLI.
 The protocol has one DPI value per profile, not a list of DPI stages, so the
 window shows one DPI for the selected profile.
 
-GPUI is pinned to an exact version (`=0.3.0`) because it is pre-1.0 and
-changes its API between minor releases. Upgrading is a deliberate change to
-the workspace `Cargo.toml`, not something `cargo update` does by itself.
+The window uses [GPUI Kit](https://github.com/longbridge/gpui-kit) for its
+components (tabs, button groups, switches, slider, selects, theme). GPUI Kit
+1.1 is built against GPUI 0.3.0, which is pre-1.0 and changes its API between
+minor releases, so `gpui-kit` is pinned to an exact version (`=1.1.0`) and
+brings the matching GPUI with it. Upgrading is a deliberate change to the
+workspace `Cargo.toml`, not something `cargo update` does by itself.

@@ -3,7 +3,8 @@ mod model;
 mod view;
 
 use clap::Parser;
-use gpui::{prelude::*, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{prelude::*, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use inzone_core::ids::Link;
 
 use crate::device::{DeviceHandle, Source};
@@ -42,9 +43,11 @@ fn main() {
     };
     let device = DeviceHandle::spawn(source, args.allow_write);
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(760.), px(860.)), cx);
-        let opened = cx.open_window(
+    gpui_kit::application().run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        let bounds = Bounds::centered(None, size(px(760.), px(880.)), cx);
+        let opened = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -53,7 +56,8 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| SettingsView::new(device, label.into(), cx)),
+            cx,
+            move |window, cx| cx.new(|cx| SettingsView::new(device, label.into(), window, cx)),
         );
         // GPUI only logs a failed window through `log`, which nothing here
         // prints; without this a missing GPU driver looks like a hang.

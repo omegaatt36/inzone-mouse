@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 anyhow = "1"
-# Exact pin: GPUI is pre-1.0 and breaks its API between minor releases.
-gpui = "=0.3.0"
-# Without wayland and x11 the Linux platform starts headless and opens no window.
-gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+# Exact pin: GPUI Kit 1.x is built against GPUI =0.3.0, which is pre-1.0 and
+# breaks its API between minor releases. GPUI Kit brings GPUI, its platform
+# layer (with x11 and wayland) and the component library as one dependency.
+gpui-kit = "=1.1.0"
