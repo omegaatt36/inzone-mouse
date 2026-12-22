@@ -1,20 +1,24 @@
+mod args;
+
 use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use inzone_core::capture;
-use inzone_core::frame::GetIndex;
+use inzone_core::frame::{Frame, GetIndex};
 use inzone_core::ids::Link;
 use inzone_core::read::{self, ButtonMode, KeyAction, BUTTONS};
-use inzone_core::settings::ProfileSlot;
+use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
+use inzone_core::write;
 use inzone_transport::fake::FakeMouse;
 use inzone_transport::{DeviceInfo, Hid, Mouse, Port};
 
-/// Read the settings of a Sony INZONE Mouse-A without a browser.
+/// Read and change the settings of a Sony INZONE Mouse-A without a browser.
 ///
-/// Every command here only reads. Write commands come after the read path has
-/// been checked on a real device.
+/// `set` and `save` only print what they would send unless --allow-write is
+/// given. Their byte layouts come from Sony's web app and have not been
+/// checked on a real mouse yet.
 #[derive(Parser)]
 #[command(name = "inzone", version)]
 struct Cli {
@@ -67,6 +71,33 @@ enum Command {
         #[arg(long)]
         path: Option<String>,
     },
+    /// Change one setting. Prints the frames instead of sending them unless
+    /// --allow-write is given.
+    Set {
+        /// Profile 1 to 4. Defaults to the active one.
+        #[arg(long, global = true)]
+        profile: Option<u32>,
+        #[arg(long, global = true)]
+        path: Option<String>,
+        /// Send the command to the mouse.
+        #[arg(long, global = true)]
+        allow_write: bool,
+        /// Afterwards, write the whole profile to onboard memory, as Sony's
+        /// Save button does.
+        #[arg(long, global = true)]
+        save: bool,
+        #[command(subcommand)]
+        what: SetWhat,
+    },
+    /// Write a profile's current settings to onboard memory.
+    Save {
+        #[arg(long)]
+        profile: Option<u32>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        allow_write: bool,
+    },
     /// Summarize a WebHID capture written by tools/webhid-logger.js.
     Capture {
         file: PathBuf,
@@ -74,6 +105,64 @@ enum Command {
         #[arg(long)]
         diff: bool,
     },
+}
+
+#[derive(Subcommand, Clone)]
+enum SetWhat {
+    /// 100 to 30000 in steps of 50.
+    Dpi {
+        value: u32,
+    },
+    /// 500, 1000, 2000, 4000 or 8000.
+    PollingRate {
+        hz: u32,
+    },
+    LiftOff {
+        distance: LiftOffArg,
+    },
+    MotionSync {
+        state: OnOff,
+    },
+    AngleSnap {
+        state: OnOff,
+    },
+    /// Status LED colour as rrggbb.
+    Led {
+        color: String,
+        /// 0 to 100. Keeps the current brightness if left out.
+        #[arg(long)]
+        brightness: Option<u8>,
+    },
+    /// One of left, right, middle, side1, side2, and what it should do:
+    /// default, off, mouse:<button>, key:[ctrl+shift+...]<key>, or
+    /// media:<play-pause|stop|previous|next|mute|volume-down|volume-up>.
+    Button {
+        button: String,
+        action: String,
+    },
+    /// Switch which profile is in use. Ignores --profile and --save.
+    ActiveProfile {
+        profile: u32,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum LiftOffArg {
+    Short,
+    Middle,
+    Long,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+impl OnOff {
+    fn is_on(self) -> bool {
+        matches!(self, OnOff::On)
+    }
 }
 
 fn main() -> Result<()> {
@@ -86,20 +175,59 @@ fn main() -> Result<()> {
             let requested = profile.map(ProfileSlot::new).transpose()?;
             with_mouse(cli.fake, path.as_deref(), |m| get(m, requested))
         }
+        Command::Set {
+            profile,
+            path,
+            allow_write,
+            save,
+            what,
+        } => {
+            let requested = profile.map(ProfileSlot::new).transpose()?;
+            with_mouse_writable(cli.fake, path.as_deref(), allow_write, |m| {
+                set(m, requested, &what, save, allow_write)
+            })
+        }
+        Command::Save {
+            profile,
+            path,
+            allow_write,
+        } => {
+            let requested = profile.map(ProfileSlot::new).transpose()?;
+            with_mouse_writable(cli.fake, path.as_deref(), allow_write, |m| {
+                let slot = resolve_profile(m, requested)?;
+                send(m, &save_frames(m, slot)?, allow_write)
+            })
+        }
         Command::Capture { file, diff } => summarize_capture(&file, diff),
     }
 }
 
-/// Runs `f` against the fake when asked, otherwise against the real mouse.
-/// Generic over the port so both paths share every line of command code.
+/// Runs `f` against the fake when asked, otherwise against the real mouse,
+/// with writes locked.
 fn with_mouse(
     fake: Option<FakeLink>,
     path: Option<&str>,
     f: impl FnOnce(&dyn Device) -> Result<()>,
 ) -> Result<()> {
+    with_mouse_writable(fake, path, false, f)
+}
+
+fn with_mouse_writable(
+    fake: Option<FakeLink>,
+    path: Option<&str>,
+    allow_write: bool,
+    f: impl FnOnce(&dyn Device) -> Result<()>,
+) -> Result<()> {
+    fn unlock<P: Port>(m: Mouse<P>, allow: bool) -> Mouse<P> {
+        if allow {
+            m.allow_writes()
+        } else {
+            m
+        }
+    }
     match fake {
-        Some(link) => f(&FakeMouse::mouse(link.into())),
-        None => f(&Hid::new()?.open_mouse(path)?),
+        Some(link) => f(&unlock(FakeMouse::mouse(link.into()), allow_write)),
+        None => f(&unlock(Hid::new()?.open_mouse(path)?, allow_write)),
     }
 }
 
@@ -109,6 +237,7 @@ trait Device {
     fn link(&self) -> Option<Link>;
     fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>>;
     fn profile_name(&self, profile: u8) -> Result<String>;
+    fn set(&self, frames: &[Frame]) -> Result<()>;
 }
 
 impl<P: Port> Device for Mouse<P> {
@@ -124,6 +253,107 @@ impl<P: Port> Device for Mouse<P> {
     fn profile_name(&self, profile: u8) -> Result<String> {
         Ok(Mouse::profile_name(self, profile)?)
     }
+    fn set(&self, frames: &[Frame]) -> Result<()> {
+        Ok(Mouse::set(self, frames)?)
+    }
+}
+
+fn resolve_profile(mouse: &dyn Device, requested: Option<ProfileSlot>) -> Result<ProfileSlot> {
+    match requested {
+        Some(slot) => Ok(slot),
+        None => {
+            let dev = read::device_info(&mouse.get(GetIndex::DeviceInformation, 0)?)?;
+            Ok(ProfileSlot::new(u32::from(dev.current_profile))?)
+        }
+    }
+}
+
+/// Sends `frames`, or prints them when writes are not allowed.
+fn send(mouse: &dyn Device, frames: &[Frame], allow_write: bool) -> Result<()> {
+    if !allow_write {
+        println!("not sent (add --allow-write to send); frames without zero padding:");
+        for f in frames {
+            let bytes = f.encode()?;
+            println!("  {}", capture::encode_hex(&bytes[..4 + f.data.len()]));
+        }
+        return Ok(());
+    }
+    mouse.set(frames)?;
+    println!("sent {} frame(s), all acknowledged", frames.len());
+    Ok(())
+}
+
+/// The save frames for a profile, built from what the mouse reports now.
+fn save_frames(mouse: &dyn Device, slot: ProfileSlot) -> Result<Vec<Frame>> {
+    let p = slot.get();
+    let pf = read::profile_function(&mouse.get(GetIndex::ProfileFunction, p)?)?;
+    let modes = read::button_modes(&mouse.get(GetIndex::ButtonsType, p)?)?;
+    let targets = read::key_actions(&mouse.get(GetIndex::ButtonsRedefinedKey, p)?)?;
+    Ok(write::save_profile(slot, &pf, &modes, &targets)?)
+}
+
+fn set(
+    mouse: &dyn Device,
+    requested: Option<ProfileSlot>,
+    what: &SetWhat,
+    save: bool,
+    allow_write: bool,
+) -> Result<()> {
+    if let SetWhat::ActiveProfile { profile } = what {
+        let frame = write::active_profile(ProfileSlot::new(*profile)?);
+        return send(mouse, &[frame], allow_write);
+    }
+
+    let slot = resolve_profile(mouse, requested)?;
+    let frame = match what {
+        SetWhat::Dpi { value } => write::dpi(slot, Dpi::new(*value)?),
+        SetWhat::PollingRate { hz } => {
+            let rate = PollingRate::from_hz(*hz)?;
+            if mouse.link() == Some(Link::Wired) && rate.hz() > 1000 {
+                eprintln!("note: Sony lists 1000 Hz as the wired maximum");
+            }
+            write::polling_rate(slot, rate)
+        }
+        SetWhat::LiftOff { distance } => write::lift_off(
+            slot,
+            match distance {
+                LiftOffArg::Short => LiftOff::Short,
+                LiftOffArg::Middle => LiftOff::Middle,
+                LiftOffArg::Long => LiftOff::Long,
+            },
+        ),
+        SetWhat::MotionSync { state } => write::motion_sync(slot, state.is_on()),
+        SetWhat::AngleSnap { state } => write::angle_snap(slot, state.is_on()),
+        SetWhat::Led { color, brightness } => {
+            let brightness = match brightness {
+                Some(b) => *b,
+                None => {
+                    read::profile_function(&mouse.get(GetIndex::ProfileFunction, slot.get())?)?
+                        .led
+                        .brightness
+                }
+            };
+            write::led(slot, args::led(color, brightness)?)?
+        }
+        SetWhat::Button { button, action } => {
+            let (mode, target) = args::button_action(action)?;
+            write::button(slot, args::button_number(button)?, mode, target)?
+        }
+        SetWhat::ActiveProfile { .. } => unreachable!("handled above"),
+    };
+    send(mouse, &[frame], allow_write)?;
+
+    if save {
+        if allow_write {
+            send(mouse, &save_frames(mouse, slot)?, true)?;
+        } else {
+            println!(
+                "then save profile {} (built from what the mouse reports after the change)",
+                slot.get()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn list(all: bool) -> Result<()> {
