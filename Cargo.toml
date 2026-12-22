@@ -5,7 +5,7 @@ members = ["crates/inzone-core", "crates/inzone-transport", "crates/inzone-cli"]
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.88"
 
 [workspace.dependencies]
 inzone-core = { path = "crates/inzone-core" }
