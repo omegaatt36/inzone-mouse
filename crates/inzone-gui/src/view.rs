@@ -6,14 +6,15 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _};
 use gpui_kit::{
     canvas, div, prelude::*, px, rgb, size, AnyElement, Context, Div, Entity, FocusHandle, Hsla,
-    KeyDownEvent, Keystroke, Pixels, SharedString, Size, Subscription, Task, TestSupportExt as _,
-    Window,
+    KeyDownEvent, Keystroke, Pixels, Role, SharedString, Size, Subscription, Task,
+    TestSupportExt as _, Window,
 };
 use inzone_core::ids::Link;
 use inzone_core::left_click;
@@ -255,23 +256,16 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn pick_kind(&mut self, kind: ActionKind, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_kind(&mut self, kind: ActionKind, _window: &mut Window, cx: &mut Context<Self>) {
         let button = self.button;
         self.stop_recording();
         self.kind = kind;
         match kind {
             ActionKind::Default => self.edit(cx, |d| d.set_button(button, ButtonChoice::Default)),
             ActionKind::Off => self.edit(cx, |d| d.set_button(button, ButtonChoice::Off)),
-            ActionKind::Keyboard => {
-                let has_one = self
-                    .draft()
-                    .is_some_and(|d| ActionKind::of(d.button(button)) == ActionKind::Keyboard);
-                if !has_one {
-                    self.start_recording(window, cx);
-                }
-            }
-            // These wait for a pick from their list.
-            ActionKind::Mouse | ActionKind::Media => {}
+            // Wait for the user to click "Record a shortcut" so selecting this
+            // tab from the keyboard never traps focus.
+            ActionKind::Keyboard | ActionKind::Mouse | ActionKind::Media => {}
         }
         cx.notify();
     }
@@ -299,6 +293,12 @@ impl SettingsView {
 
     fn record(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         if self.recorder.is_none() || keys::is_bare_modifier(keystroke) {
+            return;
+        }
+        let m = &keystroke.modifiers;
+        if keystroke.key == "escape" && !m.control && !m.shift && !m.alt && !m.platform {
+            self.stop_recording();
+            cx.notify();
             return;
         }
         match keys::shortcut(keystroke) {
@@ -536,12 +536,7 @@ impl SettingsView {
         let about = div()
             .flex_none()
             .max_w(px(420.))
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("INZONE Mouse-A"),
-            )
+            .child(heading("header-title", 1, "INZONE Mouse-A"))
             .child(
                 hint(
                     facts.into_iter().flatten().collect::<Vec<_>>().join(" · "),
@@ -603,9 +598,19 @@ impl SettingsView {
             }
             let long = label.chars().count() > 14;
             let selected = slot == shown;
+            let unsaved = self.edits[i].is_some();
+            let mut a11y_label = label.clone();
+            if n == active {
+                a11y_label.push_str(", active");
+            }
+            if unsaved {
+                a11y_label.push_str(", unsaved changes");
+            }
             Button::new(("profile", i))
                 .ghost()
                 .label(label)
+                .accessibility_label(a11y_label)
+                .disabled(self.busy || self.confirm.is_some())
                 .selected(selected)
                 .toggled(selected)
                 .h(px(36.))
@@ -621,7 +626,16 @@ impl SettingsView {
                 .when(n == active, |b| {
                     b.child(Tag::custom(c.accent_fill, c.accent_text, c.accent).child("In use"))
                 })
-                .when(self.edits[i].is_some(), |b| b.child(pending_dot(c)))
+                .when(unsaved, |b| {
+                    b.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(pending_dot(c))
+                            .child(div().text_xs().text_color(c.pending_text).child("*")),
+                    )
+                })
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_profile(slot, window, cx)),
                 )
@@ -637,7 +651,7 @@ impl SettingsView {
                     Button::new("activate")
                         .label("Make active")
                         .ml_2()
-                        .disabled(self.busy)
+                        .disabled(self.busy || self.confirm.is_some())
                         .on_click(
                             cx.listener(move |this, _, window, cx| {
                                 this.activate(shown, window, cx)
@@ -707,6 +721,7 @@ impl SettingsView {
                 .h(px(46.))
                 .w_full()
                 .px_3()
+                .accessibility_label(self.button_a11y_label(i, draft))
                 .bg(colors.fill)
                 .border_color(colors.border)
                 .selected(self.button == i)
@@ -834,6 +849,20 @@ impl SettingsView {
             .is_some_and(|s| s.button(i) != draft.button(i))
     }
 
+    fn button_a11y_label(&self, i: usize, draft: &ProfileSettings) -> SharedString {
+        let name = BUTTON_LABELS[i];
+        let action = model::describe(draft.button(i));
+        if let Some(base) = self.settings().filter(|s| s.button(i) != draft.button(i)) {
+            format!(
+                "{name}: {action}, unsaved (was {})",
+                model::describe(base.button(i))
+            )
+            .into()
+        } else {
+            format!("{name}: {action}").into()
+        }
+    }
+
     fn look(&self, draft: &ProfileSettings, c: &Roles) -> Look {
         let led = draft.function.led;
         let color: Hsla = rgb(led_rgb(&led)).into();
@@ -841,12 +870,16 @@ impl SettingsView {
         for (i, p) in pending.iter_mut().enumerate() {
             *p = self.button_pending(i, draft);
         }
+        let led_color = if led.brightness == 0 {
+            gpui_kit::transparent_black()
+        } else {
+            color.opacity(0.20 + 0.80 * f32::from(led.brightness) / 100.)
+        };
         Look {
             selected: self.button,
             hovered: self.hovered,
             pending,
-            // A dim LED still has to be seen on the picture.
-            led: color.opacity(0.25 + 0.75 * f32::from(led.brightness) / 100.),
+            led: led_color,
             colors: *c,
         }
     }
@@ -915,6 +948,7 @@ impl SettingsView {
                 .w(px(layout.callout_width))
                 .h(px(picture::CALLOUT_HEIGHT))
                 .px_3()
+                .accessibility_label(self.button_a11y_label(i, draft))
                 .bg(colors.fill)
                 .border_color(colors.border)
                 .selected(self.button == i)
@@ -1041,7 +1075,11 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(heading(format!("{} does", BUTTON_LABELS[button])).whitespace_nowrap())
+                    .child(div().flex_none().whitespace_nowrap().child(heading(
+                        "action-heading",
+                        2,
+                        format!("{} does", BUTTON_LABELS[button]),
+                    )))
                     .child(kinds),
             )
             .child(
@@ -1055,8 +1093,39 @@ impl SettingsView {
 
     fn render_shortcut(&self, current: ButtonChoice, cx: &Context<Self>) -> Div {
         let c = theme::roles(cx);
-        let row = div().flex().items_center().gap_3();
+        let row = div().flex().items_center().flex_wrap().gap_3();
+        let bind_esc = Button::new("record-bind-esc")
+            .label("Bind Esc")
+            .on_click(cx.listener(|this, _, _, cx| {
+                let button = this.button;
+                this.stop_recording();
+                this.edit(cx, |d| {
+                    d.set_button(
+                        button,
+                        ButtonChoice::Remap(KeyAction::Keyboard {
+                            modifiers: 0,
+                            usage: 0x29,
+                        }),
+                    )
+                });
+                cx.notify();
+            }));
         if self.recorder.is_some() {
+            let (border, content) = match &self.record_error {
+                Some(err) => (
+                    c.warning,
+                    LiveRegion::new("record-error-live", err.clone())
+                        .assertive()
+                        .text_color(c.warning)
+                        .into_any_element(),
+                ),
+                None => (
+                    c.accent,
+                    div()
+                        .child("Press a key combination, or Esc to cancel")
+                        .into_any_element(),
+                ),
+            };
             return row
                 .child(
                     div()
@@ -1066,12 +1135,10 @@ impl SettingsView {
                         .items_center()
                         .rounded_md()
                         .border_1()
-                        .border_color(c.accent)
-                        .child(match &self.record_error {
-                            Some(err) => err.clone(),
-                            None => "Press the keys you want, Esc included".to_owned(),
-                        }),
+                        .border_color(border)
+                        .child(content),
                 )
+                .child(bind_esc)
                 .child(
                     Button::new("record-cancel")
                         .label("Cancel")
@@ -1087,20 +1154,22 @@ impl SettingsView {
             }
             _ => Vec::new(),
         };
-        row.when(!keys.is_empty(), |d| {
-            d.child(
-                div()
-                    .id("shortcut")
-                    .flex()
-                    .gap_1()
-                    .children(keys.into_iter().map(|k| Kbd::label(k).outline())),
-            )
+        row.child(if keys.is_empty() {
+            hint("No shortcut set yet.", c).into_any_element()
+        } else {
+            div()
+                .id("shortcut")
+                .flex()
+                .gap_1()
+                .children(keys.into_iter().map(|k| Kbd::label(k).outline()))
+                .into_any_element()
         })
         .child(
             Button::new("record")
                 .label("Record a shortcut")
                 .on_click(cx.listener(|this, _, window, cx| this.start_recording(window, cx))),
         )
+        .child(bind_esc)
     }
 
     /// Whether the value `get` picks out has an unapplied change.
@@ -1140,6 +1209,7 @@ impl SettingsView {
                 Button::new("dpi-down")
                     .label("−")
                     .accessibility_label("Lower DPI")
+                    .disabled(dpi <= u32::from(MIN_DPI))
                     .on_click(set_dpi(dpi.saturating_sub(step).max(u32::from(MIN_DPI)))),
             )
             .child(
@@ -1155,6 +1225,7 @@ impl SettingsView {
                 Button::new("dpi-up")
                     .label("+")
                     .accessibility_label("Raise DPI")
+                    .disabled(dpi >= u32::from(MAX_DPI))
                     .on_click(set_dpi((dpi + step).min(u32::from(MAX_DPI)))),
             );
         let presets = segmented(
@@ -1215,7 +1286,10 @@ impl SettingsView {
         let lift_changed = self.changed(draft, |s| s.function.lift_off);
         let motion_changed = self.changed(draft, |s| s.function.motion_sync);
         let angle_changed = self.changed(draft, |s| s.function.angle_snap);
-        let content = div().flex().flex_col().child(heading("Sensor"));
+        let content = div()
+            .flex()
+            .flex_col()
+            .child(heading("sensor-heading", 2, "Sensor"));
         let content = if narrow {
             content
                 .child(row(
@@ -1301,7 +1375,7 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .child(heading("Status LED"))
+            .child(heading("led-heading", 2, "Status LED"))
             .child(row(
                 "Colour",
                 colour_changed,
@@ -1340,15 +1414,13 @@ impl SettingsView {
 
     /// One line on where things stand, most pressing first.
     fn render_status(&self, c: &Roles) -> Option<AnyElement> {
-        let line = |text: String, color: Hsla| {
-            div()
-                .id("status")
-                .text_color(color)
-                .child(text)
-                .into_any_element()
+        let line = |text: String, color: Hsla, assertive: bool| {
+            let live = LiveRegion::new("status-live", text).text_color(color);
+            let live = if assertive { live.assertive() } else { live };
+            div().id("status").child(live).into_any_element()
         };
         if let Some(err) = &self.error {
-            return Some(line(err.clone(), c.warning));
+            return Some(line(err.clone(), c.warning, true));
         }
         match &self.last_outcome {
             Some(Outcome::Preview { frames, then_save }) => {
@@ -1360,6 +1432,7 @@ impl SettingsView {
                 return Some(line(
                     format!("Not sent. Would send: {}{save}", frames.join(" | ")),
                     c.text,
+                    false,
                 ));
             }
             Some(Outcome::Sent { frames, saved }) => {
@@ -1367,6 +1440,7 @@ impl SettingsView {
                 return Some(line(
                     format!("Sent {frames} frame(s), all acknowledged{save}."),
                     c.success,
+                    false,
                 ));
             }
             None => {}
@@ -1396,7 +1470,10 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(Tag::custom(c.pending_fill, c.pending_text, c.pending).child(count))
+                .child(
+                    Tag::custom(c.pending_fill, c.pending_text, c.pending)
+                        .child(LiveRegion::new("status-live", count)),
+                )
                 .child(summary)
                 .into_any_element(),
         )
@@ -1466,7 +1543,11 @@ impl SettingsView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_color(c.warning).child(title))
+                        .child(
+                            LiveRegion::new("left-click-live", title)
+                                .assertive()
+                                .text_color(c.warning),
+                        )
                         .child(div().text_xs().child(
                             "To undo it without a mouse, use Tab and Enter in this window, or run:",
                         ))
@@ -1602,11 +1683,15 @@ fn segmented<const N: usize>(
         }))
 }
 
-fn heading(text: impl Into<SharedString>) -> Div {
+fn heading(id: &'static str, level: usize, text: impl Into<SharedString>) -> impl IntoElement {
     div()
+        .id(id)
+        .role(Role::Heading)
+        .aria_level(level)
         .text_base()
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .child(text.into())
+        .test_support()
 }
 
 fn hint(text: impl Into<SharedString>, c: &Roles) -> Div {
@@ -1681,7 +1766,7 @@ fn message(
         .items_center()
         .justify_center()
         .gap_4()
-        .child(heading(title))
+        .child(heading("message-title", 2, title))
         .children(detail.map(|d| {
             div()
                 .max_w(px(560.))
@@ -1886,6 +1971,8 @@ mod tests {
         let (window, view) = open(cx, false);
         click(cx, window, ("button", 4usize));
         click(cx, window, ("kind", 4usize));
+        read(cx, &view, |v| assert!(v.recorder.is_none()));
+        click(cx, window, "record");
         read(cx, &view, |v| assert!(v.recorder.is_some()));
         press(cx, window, "f25");
         read(cx, &view, |v| {
@@ -1911,6 +1998,84 @@ mod tests {
                 "Ctrl+Shift+Z"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn recording_can_be_cancelled_with_escape_and_escape_can_be_bound_explicitly(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view) = open(cx, false);
+        click(cx, window, ("button", 4usize));
+        click(cx, window, ("kind", 4usize));
+        read(cx, &view, |v| {
+            assert!(v.recorder.is_none());
+            assert!(!v.dirty());
+        });
+        click(cx, window, "record");
+        read(cx, &view, |v| assert!(v.recorder.is_some()));
+        press(cx, window, "escape");
+        read(cx, &view, |v| {
+            assert!(v.recorder.is_none());
+            assert!(!v.dirty());
+            assert_eq!(v.draft().unwrap().button(4), ButtonChoice::Default);
+        });
+        click(cx, window, "record-bind-esc");
+        read(cx, &view, |v| {
+            assert_eq!(
+                v.draft().unwrap().button(4),
+                ButtonChoice::Remap(KeyAction::Keyboard {
+                    modifiers: 0,
+                    usage: 0x29
+                })
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn button_selectors_and_profiles_expose_accessible_labels(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let (window, view) = open(cx, false);
+        click(cx, window, ("button", 4usize));
+        click(cx, window, ("kind", 1usize));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find_by_label("Left: Default");
+            window.find_by_label("Right: Default");
+            window.find_by_label("Middle: Default");
+            window.find_by_label("Side 1: Default");
+            window.find_by_label("Side 2: Off, unsaved (was Default)");
+            window.find_by_label("1. Fake 800, active, unsaved changes");
+            let headings = window.find_all_by_role(Role::Heading);
+            assert!(headings.len() >= 4, "got {} headings", headings.len());
+        })
+        .unwrap();
+        // Confirm state locks profile switching and activation.
+        click(cx, window, ("button", 0usize));
+        click(cx, window, ("kind", 1usize));
+        let (window_w, view_w) = open(cx, true);
+        turn_left_off(cx, window_w);
+        click(cx, window_w, "apply");
+        read(cx, &view_w, |v| assert_eq!(v.confirm, Some(Risky::Apply)));
+        click(cx, window_w, ("profile", 1usize));
+        read(cx, &view_w, |v| {
+            assert_eq!(v.snapshot.as_ref().unwrap().slot.get(), 1);
+            assert_eq!(v.confirm, Some(Risky::Apply));
+        });
+        drop(view);
+    }
+
+    #[gpui_kit::test]
+    fn led_brightness_zero_renders_unlit(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        cx.update_window(window.into(), |_, _, cx| {
+            view.update(cx, |v, cx| {
+                v.edit(cx, |d| d.function.led.brightness = 0);
+                let draft = v.draft().unwrap();
+                let look = v.look(&draft, theme::roles(cx));
+                assert_eq!(look.led.a, 0.0);
+            });
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
