@@ -25,6 +25,13 @@ const SEND_GAP: Duration = Duration::from_millis(40);
 /// How long to wait for an answer before sending again. Matches the web app.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTEMPTS: u32 = 3;
+/// How long nothing may come after a resend before the next request goes out.
+/// A mouse that is slow rather than deaf answers every copy of the request,
+/// one `ANSWER_TIMEOUT` plus one `SEND_GAP` apart.
+const QUIET_AFTER_RESEND: Duration = Duration::from_millis(1500);
+/// Most reports thrown away in one go, so that a device that never stops
+/// sending cannot hold up a request forever. Linux queues 64 per open device.
+const MAX_DISCARDED: usize = 64;
 
 /// Why a [`Port`] could not carry a report. Each port has its own causes, so
 /// they are boxed here.
@@ -136,6 +143,12 @@ impl<P: Port> Mouse<P> {
         Ok(())
     }
 
+    /// Sends `request` until it is answered.
+    ///
+    /// An answer names its command and index but not which request it belongs
+    /// to, so one left over from an earlier request would pass for the answer
+    /// to a similar one, such as the next part of a save. Whatever is still
+    /// waiting or on its way is therefore thrown away.
     fn exchange(
         &self,
         request: &Frame,
@@ -143,32 +156,60 @@ impl<P: Port> Mouse<P> {
     ) -> Result<Vec<Frame>, TransportError> {
         let encoded = request.encode()?;
 
-        for _ in 0..ATTEMPTS {
+        for attempt in 1..=ATTEMPTS {
             thread::sleep(self.send_gap);
+            self.discard_until_quiet_for(Duration::ZERO);
             self.port.write(&encoded).map_err(TransportError::Write)?;
-            let mut got = Vec::new();
-            let deadline = Instant::now() + ANSWER_TIMEOUT;
-            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                let Some(raw) = self.port.read(left).map_err(TransportError::Read)? else {
-                    break;
-                };
-                // Skip anything that is not a valid frame, as the web app does.
-                let Ok(frame) = Frame::decode(&raw) else {
-                    continue;
-                };
-                if !frame.answers(request) {
-                    continue;
-                }
-                if let Some(field) = frame.rejection() {
-                    return Err(TransportError::Rejected(field));
-                }
-                got.push(frame);
-                if done(&got) {
-                    return Ok(got);
-                }
+            let result = self.collect(request, &done);
+            if matches!(result, Err(TransportError::Timeout)) {
+                continue;
+            }
+            if attempt > 1 {
+                self.discard_until_quiet_for(QUIET_AFTER_RESEND);
+            }
+            return result;
+        }
+        Err(TransportError::Timeout)
+    }
+
+    /// Reads answers to one copy of `request` until `done`.
+    fn collect(
+        &self,
+        request: &Frame,
+        done: impl Fn(&[Frame]) -> bool,
+    ) -> Result<Vec<Frame>, TransportError> {
+        let mut got = Vec::new();
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Some(raw) = self.port.read(left).map_err(TransportError::Read)? else {
+                break;
+            };
+            // Skip anything that is not a valid frame, as the web app does.
+            let Ok(frame) = Frame::decode(&raw) else {
+                continue;
+            };
+            if !frame.answers(request) {
+                continue;
+            }
+            if let Some(field) = frame.rejection() {
+                return Err(TransportError::Rejected(field));
+            }
+            got.push(frame);
+            if done(&got) {
+                return Ok(got);
             }
         }
         Err(TransportError::Timeout)
+    }
+
+    /// Throws away reports until none has come for `quiet`. A read error is
+    /// left for the next request to run into.
+    fn discard_until_quiet_for(&self, quiet: Duration) {
+        for _ in 0..MAX_DISCARDED {
+            if !matches!(self.port.read(quiet), Ok(Some(_))) {
+                return;
+            }
+        }
     }
 
     /// Reads a profile name. The first answer (part 0) holds the length in
@@ -197,7 +238,7 @@ mod tests {
     use inzone_core::read::{self, BatteryLevel, Model};
 
     use super::*;
-    use crate::fake::{FakeMouse, FakeState};
+    use crate::fake::{FakeMouse, FakeState, Fault};
 
     #[test]
     fn reads_device_info_over_the_fake() {
@@ -309,6 +350,88 @@ mod tests {
         assert_eq!(mouse.port().state().saved, vec![1]);
         let back = read::button_modes(&mouse.get(GetIndex::ButtonsType, 1).unwrap()).unwrap();
         assert_eq!(back, modes);
+    }
+
+    fn faulty(faults: impl IntoIterator<Item = Option<Fault>>) -> Mouse<FakeMouse> {
+        let mut state = FakeState::new(Link::Wired);
+        state.faults = faults.into_iter().collect();
+        FakeMouse::mouse_with(state).allow_writes()
+    }
+
+    /// Late enough that the request is sent again before the answer comes.
+    const TOO_LATE: Fault = Fault::Late(Duration::from_millis(1400));
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_the_next_one() {
+        // The first answer misses its deadline, so profile 1 is asked for
+        // twice and answered twice.
+        let mouse = faulty([Some(TOO_LATE)]);
+        assert_eq!(mouse.profile_name(1).unwrap(), "Fake 800");
+        assert_eq!(mouse.profile_name(2).unwrap(), "Fake 1600");
+        assert_eq!(mouse.profile_name(4).unwrap(), "");
+    }
+
+    #[test]
+    fn a_mouse_that_is_always_late_still_gives_the_right_answers() {
+        let mouse = faulty(vec![Some(TOO_LATE); 20]);
+        assert_eq!(mouse.profile_name(1).unwrap(), "Fake 800");
+        assert_eq!(mouse.profile_name(2).unwrap(), "Fake 1600");
+    }
+
+    #[test]
+    fn a_refused_save_part_is_reported_after_a_late_ack() {
+        let default = [read::ButtonMode::Default; 5];
+        let pf = read::profile_function(&[1, 0, 0, 15, 0, 0, 80, 1, 2, 3]).unwrap();
+        let frames = inzone_core::write::save_profile(
+            inzone_core::settings::ProfileSlot::new(1).unwrap(),
+            &pf,
+            &default,
+            &[read::KeyAction::None; 5],
+        )
+        .unwrap();
+        // Part 0 twice, part 1, then part 2 refused.
+        let mouse = faulty([Some(TOO_LATE), None, None, Some(Fault::Refused(4))]);
+        assert!(matches!(
+            mouse.set(&frames),
+            Err(TransportError::Rejected(RejectedField::Data))
+        ));
+    }
+
+    #[test]
+    fn a_lost_request_is_sent_again() {
+        let mouse = faulty([Some(Fault::Lost), Some(Fault::Lost)]);
+        assert_eq!(mouse.get(GetIndex::Battery, 0).unwrap(), vec![2]);
+        assert_eq!(mouse.port().sent().len(), 3);
+    }
+
+    #[test]
+    fn it_gives_up_after_three_attempts() {
+        let mouse = faulty(vec![Some(Fault::Lost); 3]);
+        assert!(matches!(
+            mouse.get(GetIndex::Battery, 0),
+            Err(TransportError::Timeout)
+        ));
+        assert_eq!(mouse.port().sent().len(), 3);
+        // The mouse is still usable afterwards.
+        assert_eq!(mouse.get(GetIndex::Battery, 0).unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn a_report_that_is_no_frame_is_skipped() {
+        let mouse = faulty([Some(Fault::Garbage(vec![0xa0, 4, 0, 1]))]);
+        assert_eq!(mouse.get(GetIndex::Battery, 0).unwrap(), vec![2]);
+        assert_eq!(mouse.port().sent().len(), 2);
+    }
+
+    #[test]
+    fn unplugging_is_an_error_at_once() {
+        let mouse = faulty([None, Some(Fault::Unplugged)]);
+        mouse.get(GetIndex::Battery, 0).unwrap();
+        assert!(matches!(
+            mouse.get(GetIndex::Battery, 0),
+            Err(TransportError::Write(_))
+        ));
+        assert_eq!(mouse.port().sent().len(), 1);
     }
 
     #[test]
