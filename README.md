@@ -139,6 +139,9 @@ When no button would left-click any more, the window says so, and Apply or Make
 active asks once more before sending. The question works from the keyboard:
 Enter or Esc goes back, Tab then Enter sends.
 
+The colours are [Flexoki](https://stephango.com/flexoki) by Steph Ango, light or
+dark with the system's setting. `--theme light` or `--theme dark` picks one.
+
 Recording a shortcut assumes a US keyboard layout and always stores the left
 Ctrl, Shift, Alt or Cmd. Combinations that the system keeps for itself never
 reach the window; set those with `inzone set button side1 key:...`.
@@ -191,3 +194,6 @@ shall be dual licensed as above, without any additional terms or conditions.
 
 Dependencies keep their own licenses; anyone who distributes built programs has
 to include the notices those licenses ask for.
+
+The desktop app's colours come from Flexoki, which has its own MIT licence:
+[licenses/flexoki.txt](licenses/flexoki.txt).

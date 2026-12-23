@@ -28,6 +28,9 @@ struct Args {
     /// Let Apply send set and save commands to the mouse.
     #[arg(long)]
     allow_write: bool,
+    /// Colours of the window.
+    #[arg(long, value_enum, default_value_t = theme::Choice::System)]
+    theme: theme::Choice,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -47,7 +50,6 @@ fn main() {
 
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        theme::apply(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(820.)), cx);
         let opened = gpui_kit::open_window(
             WindowOptions {
@@ -60,7 +62,10 @@ fn main() {
                 ..Default::default()
             },
             cx,
-            move |window, cx| cx.new(|cx| SettingsView::new(device, label.into(), window, cx)),
+            move |window, cx| {
+                theme::init(args.theme, window, cx);
+                cx.new(|cx| SettingsView::new(device, label.into(), window, cx))
+            },
         );
         // GPUI only logs a failed window through `log`, which nothing here
         // prints; without this a missing GPU driver looks like a hang.
