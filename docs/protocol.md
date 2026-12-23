@@ -128,11 +128,14 @@ Remap target, 3 bytes (get 6 and 8):
 | byte 0 | meaning | bytes 1..3 |
 |---|---|---|
 | `FF` | none | `FF FF` |
-| `00` | mouse button | button 1..5, `FF` |
+| `00` | mouse button | button 1..5, `00` (see below) |
 | `01` | keyboard key | modifier bitmask (bit 0 LCtrl, 1 LShift, 2 LAlt, 3 LGUI, 4 RCtrl, 5 RShift, 6 RAlt, 7 RGUI), HID keyboard usage |
 | `02` | media key | HID consumer usage, little endian (`CD` play/pause, `B7` stop, `B6` previous, `B5` next, `E2` mute, `EA` volume down, `E9` volume up) |
 
-All Seen.
+All Seen. For a mouse button the web app sends `00` as the last byte, in set
+button and in save profile, and ignores that byte when it reads a target (Seen).
+What the mouse itself reports there is Unknown; an earlier version of this table
+said `FF`.
 
 ### Profile name (get 2)
 

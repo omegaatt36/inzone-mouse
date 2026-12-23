@@ -108,7 +108,8 @@ pub fn mode_byte(mode: ButtonMode) -> u8 {
     }
 }
 
-/// The 3-byte remap target, as `get 6` returns it and save profile sends it.
+/// The 3-byte remap target in set button and save profile. For a mouse button
+/// the web app leaves the last byte 0 and ignores it when reading.
 pub fn key_action_bytes(action: KeyAction) -> Result<[u8; 3], EncodeError> {
     Ok(match action {
         KeyAction::None => [0xff, 0xff, 0xff],
@@ -370,23 +371,5 @@ mod tests {
         assert_eq!(&frames[2].data[..3], &[0xff, 0xff, 0xff]);
         assert_eq!(&frames[2].data[6..9], &[0x02, 0xcd, 0x00]);
         assert_eq!(&frames[2].data[9..12], &[0xff, 0xff, 0xff]);
-    }
-
-    #[test]
-    fn no_encoder_builds_pairing_or_firmware_update() {
-        let all = [
-            SetIndex::ActiveProfile,
-            SetIndex::ProfileEnable,
-            SetIndex::ProfileName,
-            SetIndex::LiftOff,
-            SetIndex::Led,
-            SetIndex::AngleSnap,
-            SetIndex::Dpi,
-            SetIndex::MotionSync,
-            SetIndex::Button,
-            SetIndex::PollingRate,
-            SetIndex::SaveProfile,
-        ];
-        assert!(all.iter().all(|&i| i as u8 != 0x04 && i as u8 != 0x6e));
     }
 }

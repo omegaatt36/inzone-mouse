@@ -53,8 +53,7 @@ pub enum GetIndex {
 ///
 /// Dongle pairing (4) and firmware update (0x6E) are left out on purpose: the
 /// web app never sends them, so their payloads are unknown, and a wrong one
-/// could unpair the dongle or brick the mouse. Leaving them out of the enum
-/// means no code path here can build them.
+/// could unpair the dongle or brick the mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetIndex {
     ActiveProfile = 0,
@@ -68,6 +67,22 @@ pub enum SetIndex {
     Button = 9,
     PollingRate = 0x10,
     SaveProfile = 0x50,
+}
+
+impl SetIndex {
+    pub const ALL: [SetIndex; 11] = [
+        SetIndex::ActiveProfile,
+        SetIndex::ProfileEnable,
+        SetIndex::ProfileName,
+        SetIndex::LiftOff,
+        SetIndex::Led,
+        SetIndex::AngleSnap,
+        SetIndex::Dpi,
+        SetIndex::MotionSync,
+        SetIndex::Button,
+        SetIndex::PollingRate,
+        SetIndex::SaveProfile,
+    ];
 }
 
 /// `index` values for `Command::Notification`.
@@ -206,6 +221,12 @@ impl Frame {
             packet: Packet(bytes[2]),
             data: bytes[4..4 + len].to_vec(),
         })
+    }
+
+    /// Whether this is a set request with an index from [`SetIndex`]. A frame
+    /// can be built by hand with any bytes, so the place that sends it asks.
+    pub fn is_known_set(&self) -> bool {
+        self.command == Command::Set as u8 && SetIndex::ALL.iter().any(|&i| i as u8 == self.index)
     }
 
     pub fn is_notification(&self) -> bool {
