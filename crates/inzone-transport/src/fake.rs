@@ -6,7 +6,7 @@
 //! `docs/protocol.md`; until that is checked on a device, passing against the
 //! fake proves the code matches the doc, not that it matches the mouse.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -31,6 +31,21 @@ pub struct FakeProfile {
     pub name: String,
 }
 
+/// Something that goes wrong with one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// The answer comes this long after the request.
+    Late(Duration),
+    /// The request is lost: it changes nothing and gets no answer.
+    Lost,
+    /// The mouse refuses the request with this NAK code.
+    Refused(u8),
+    /// This report comes instead of an answer.
+    Garbage(Vec<u8>),
+    /// The device goes away. Every call fails from here on.
+    Unplugged,
+}
+
 #[derive(Debug, Clone)]
 pub struct FakeState {
     pub link: Link,
@@ -50,6 +65,9 @@ pub struct FakeState {
     pub noisy: bool,
     /// Profiles that got the last part of a save, in order.
     pub saved: Vec<u8>,
+    /// What happens to the next requests, one entry each; `None` lets one
+    /// through. Requests after the last entry are answered normally.
+    pub faults: VecDeque<Option<Fault>>,
 }
 
 impl FakeState {
@@ -84,14 +102,25 @@ impl FakeState {
             button_defaults: defaults,
             noisy: false,
             saved: Vec::new(),
+            faults: VecDeque::new(),
         }
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the fake mouse was unplugged")]
+struct Unplugged;
+
 /// A [`Port`] backed by [`FakeState`].
+///
+/// It runs on a clock of its own that only moves when a read waits, so a late
+/// answer or a timeout takes no real time.
 pub struct FakeMouse {
     state: RefCell<FakeState>,
-    pending: RefCell<VecDeque<[u8; FRAME_LEN]>>,
+    now: Cell<Duration>,
+    /// Reports on their way to the host and when each arrives, soonest first.
+    pending: RefCell<VecDeque<(Duration, Vec<u8>)>>,
+    unplugged: Cell<bool>,
     /// Every frame the host sent, oldest first.
     sent: RefCell<Vec<[u8; FRAME_LEN]>>,
 }
@@ -100,7 +129,9 @@ impl FakeMouse {
     pub fn new(state: FakeState) -> Self {
         Self {
             state: RefCell::new(state),
+            now: Cell::new(Duration::ZERO),
             pending: RefCell::new(VecDeque::new()),
+            unplugged: Cell::new(false),
             sent: RefCell::new(Vec::new()),
         }
     }
@@ -121,6 +152,20 @@ impl FakeMouse {
 
     pub fn sent(&self) -> Vec<[u8; FRAME_LEN]> {
         self.sent.borrow().clone()
+    }
+
+    fn check_plugged_in(&self) -> Result<(), PortError> {
+        if self.unplugged.get() {
+            return Err(Unplugged.into());
+        }
+        Ok(())
+    }
+
+    fn encoded_answers(&self, request: &Frame) -> Result<Vec<Vec<u8>>, PortError> {
+        self.answer(request)
+            .iter()
+            .map(|f| Ok(f.encode()?.to_vec()))
+            .collect()
     }
 
     fn answer(&self, request: &Frame) -> Vec<Frame> {
@@ -303,19 +348,55 @@ fn name_frames(request: &Frame, name: &str) -> Vec<Frame> {
 
 impl Port for FakeMouse {
     fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError> {
+        let fault = self.state.borrow_mut().faults.pop_front().flatten();
+        if fault == Some(Fault::Unplugged) {
+            self.unplugged.set(true);
+        }
+        self.check_plugged_in()?;
         self.sent.borrow_mut().push(*frame);
+
         // A frame the fake cannot parse gets no answer, like a real device
         // ignoring garbage; the caller then times out.
-        if let Ok(request) = Frame::decode(frame) {
-            let mut pending = self.pending.borrow_mut();
-            for f in self.answer(&request) {
-                pending.push_back(f.encode()?);
+        let Ok(request) = Frame::decode(frame) else {
+            return Ok(());
+        };
+        let mut delay = Duration::ZERO;
+        let answers = match fault {
+            Some(Fault::Lost) => return Ok(()),
+            Some(Fault::Garbage(report)) => vec![report],
+            Some(Fault::Refused(code)) => vec![Frame {
+                data: vec![0xec, 0xfa, code],
+                ..request
             }
-        }
+            .encode()?
+            .to_vec()],
+            Some(Fault::Late(by)) => {
+                delay = by;
+                self.encoded_answers(&request)?
+            }
+            Some(Fault::Unplugged) | None => self.encoded_answers(&request)?,
+        };
+        let mut pending = self.pending.borrow_mut();
+        // One request at a time: an answer never overtakes an earlier one.
+        let earliest = pending.back().map_or(Duration::ZERO, |&(due, _)| due);
+        let due = earliest.max(self.now.get() + delay);
+        pending.extend(answers.into_iter().map(|a| (due, a)));
         Ok(())
     }
 
-    fn read(&self, _timeout: Duration) -> Result<Option<Vec<u8>>, PortError> {
-        Ok(self.pending.borrow_mut().pop_front().map(|f| f.to_vec()))
+    fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PortError> {
+        self.check_plugged_in()?;
+        let give_up = self.now.get() + timeout;
+        let mut pending = self.pending.borrow_mut();
+        match pending.front() {
+            Some(&(due, _)) if due <= give_up => {
+                self.now.set(self.now.get().max(due));
+                Ok(pending.pop_front().map(|(_, report)| report))
+            }
+            _ => {
+                self.now.set(give_up);
+                Ok(None)
+            }
+        }
     }
 }

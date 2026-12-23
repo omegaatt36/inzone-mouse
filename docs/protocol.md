@@ -202,6 +202,9 @@ Save profile is three packets with part numbers 0, 1, 2 (Seen):
 2. That get answers really look as described: `inzone info`, `inzone get`.
 3. Whether single sets persist across a power cycle without save profile.
 4. Whether the cable really caps the polling rate at 1000 Hz.
+5. Whether an answer repeats the packet byte of its request. If it does,
+   comparing it would tell a late answer to an earlier request apart from the
+   one being waited for, and the wait after a resend could go.
 
-For 3 and 4, capture the web app with `tools/webhid-logger.js` while changing
+For 3 to 5, capture the web app with `tools/webhid-logger.js` while changing
 one control at a time, then compare with `inzone capture <file> --diff`.
