@@ -1,21 +1,28 @@
-//! The settings window, built from GPUI Kit components.
+//! The settings window: a picture of the mouse to pick a button from, the
+//! picked button's action under it, and the sensor and LED beside it. Narrow
+//! windows stack the same parts and scroll.
 
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
-use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, Selectable as _};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::{
-    div, prelude::*, px, rgb, AnyElement, App, Context, Entity, Hsla, SharedString, Task, Window,
+    canvas, div, prelude::*, px, rgb, size, AnyElement, Context, Div, Entity, FocusHandle, Hsla,
+    Keystroke, Pixels, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
 };
 use inzone_core::ids::Link;
-use inzone_core::read::{Led, BUTTONS};
+use inzone_core::read::{KeyAction, Led, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, DPI_STEP, MAX_DPI, MIN_DPI};
 
 use crate::device::{self, DeviceHandle, Outcome};
-use crate::model::{self, ButtonChoice, ProfileSettings, Snapshot};
+use crate::keys;
+use crate::model::{self, ActionKind, ButtonChoice, ProfileSettings, Snapshot, BUTTON_LABELS};
+use crate::picture::{self, Look, StageLayout};
+use crate::theme;
 
 const DPI_PRESETS: [u32; 6] = [400, 800, 1600, 3200, 6400, 12_800];
 const LIFT_OFFS: [(LiftOff, &str); 3] = [
@@ -23,27 +30,53 @@ const LIFT_OFFS: [(LiftOff, &str); 3] = [
     (LiftOff::Middle, "Middle"),
     (LiftOff::Long, "Long"),
 ];
-const LED_PRESETS: [u32; 7] = [
-    0xffffff, 0xff0000, 0xff8000, 0x00ff00, 0x00ffff, 0x0000ff, 0x8000ff,
+const LED_PRESETS: [(u32, &str); 7] = [
+    (0xffffff, "White"),
+    (0xff0000, "Red"),
+    (0xff8000, "Orange"),
+    (0x00ff00, "Green"),
+    (0x00ffff, "Cyan"),
+    (0x0000ff, "Blue"),
+    (0x8000ff, "Purple"),
 ];
 
-type ChoiceList = Vec<SharedString>;
+/// The smallest window that gets the picture with labels around it.
+const WIDE: (f32, f32) = (1120., 640.);
+const CONTROL_HEIGHT: f32 = 32.;
+
+/// The user's unapplied changes to one profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Edit {
+    /// What the mouse held when the changes were made on top of it.
+    base: ProfileSettings,
+    edited: ProfileSettings,
+}
 
 pub struct SettingsView {
     device: DeviceHandle,
     source_label: SharedString,
     snapshot: Option<Snapshot>,
-    /// The user's edits to `snapshot.settings`; equal to it when nothing
-    /// changed.
-    draft: Option<ProfileSettings>,
+    /// Unapplied changes, one entry per profile, so that looking at another
+    /// profile does not lose them.
+    edits: [Option<Edit>; 4],
     save_after_apply: bool,
     busy: bool,
     error: Option<String>,
     last_outcome: Option<Outcome>,
+    /// The button the action panel is about.
+    button: usize,
+    /// The group of actions on show, which may differ from the button's own
+    /// while the user is still choosing.
+    kind: ActionKind,
+    hovered: Option<usize>,
+    /// Listens for a keyboard shortcut while it is there.
+    recorder: Option<Subscription>,
+    record_error: Option<String>,
+    focus: FocusHandle,
+    /// Size of the picture's area in the last frame.
+    stage: Option<Size<Pixels>>,
     brightness: Entity<SliderState>,
-    /// One picker per button, in `BUTTONS` order, listing `model::button_choices`.
-    pickers: Vec<Entity<SelectState<ChoiceList>>>,
-    _subscriptions: Vec<gpui_kit::Subscription>,
+    _brightness_changes: Subscription,
     _job: Option<Task<()>>,
 }
 
@@ -55,57 +88,52 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let brightness = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.));
-        let mut subscriptions = vec![cx.subscribe(&brightness, |this, _, event, cx| {
+        let changes = cx.subscribe(&brightness, |this, _, event, cx| {
             let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
             let value = value.start().round().clamp(0., 100.) as u8;
             this.edit(cx, |d| d.function.led.brightness = value);
-        })];
-
-        let labels: ChoiceList = model::button_choices()
-            .into_iter()
-            .map(|c| model::describe(c).into())
-            .collect();
-        let mut pickers = Vec::with_capacity(BUTTONS.len());
-        for i in 0..BUTTONS.len() {
-            let picker = cx.new(|cx| SelectState::new(labels.clone(), None, window, cx));
-            subscriptions.push(cx.subscribe_in(
-                &picker,
-                window,
-                move |this, _, event: &SelectEvent<ChoiceList>, _, cx| {
-                    let SelectEvent::Confirm(Some(label)) = event else {
-                        return;
-                    };
-                    if let Some(choice) = model::button_choices()
-                        .into_iter()
-                        .find(|c| model::describe(*c) == label.as_ref())
-                    {
-                        this.edit(cx, |d| d.set_button(i, choice));
-                    }
-                },
-            ));
-            pickers.push(picker);
-        }
-
+        });
         let mut view = Self {
             device,
             source_label,
             snapshot: None,
-            draft: None,
+            edits: [None; 4],
             save_after_apply: true,
             busy: false,
             error: None,
             last_outcome: None,
+            // Side 2: the main buttons are the ones people rarely remap.
+            button: 4,
+            kind: ActionKind::Default,
+            hovered: None,
+            recorder: None,
+            record_error: None,
+            focus: cx.focus_handle(),
+            stage: None,
             brightness,
-            pickers,
-            _subscriptions: subscriptions,
+            _brightness_changes: changes,
             _job: None,
         };
         view.load(None, window, cx);
         view
     }
 
+    fn settings(&self) -> Option<ProfileSettings> {
+        self.snapshot.as_ref()?.settings
+    }
+
+    /// What the window shows: the mouse's settings with the user's changes.
+    fn draft(&self) -> Option<ProfileSettings> {
+        let settings = self.settings()?;
+        Some(self.edits[self.edit_index()?].map_or(settings, |e| e.edited))
+    }
+
+    fn edit_index(&self) -> Option<usize> {
+        Some(usize::from(self.snapshot.as_ref()?.slot.get()) - 1)
+    }
+
     /// Reads the mouse again. `slot` picks the profile to show; `None` shows
-    /// the active one.
+    /// the active one. Unapplied changes stay.
     pub fn load(&mut self, slot: Option<ProfileSlot>, window: &mut Window, cx: &mut Context<Self>) {
         let device = self.device.clone();
         let read = cx
@@ -117,8 +145,7 @@ impl SettingsView {
                 view.busy = false;
                 match result {
                     Ok(snap) => {
-                        view.draft = snap.settings;
-                        view.snapshot = Some(snap);
+                        view.show(snap);
                         view.error = None;
                         view.sync_controls(window, cx);
                     }
@@ -131,46 +158,139 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Points the stateful components (slider, pickers) at the draft. Plain
-    /// buttons read the draft on every render and need no syncing.
+    fn show(&mut self, snap: Snapshot) {
+        self.snapshot = Some(snap);
+        let (Some(i), Some(fresh)) = (self.edit_index(), self.settings()) else {
+            return;
+        };
+        self.edits[i] = self.edits[i]
+            .map(|e| Edit {
+                base: fresh,
+                edited: e.base.rebase(&e.edited, &fresh),
+            })
+            .filter(|e| e.edited != e.base);
+    }
+
+    fn open_profile(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_outcome = None;
+        self.stop_recording();
+        self.load(Some(slot), window, cx);
+    }
+
+    /// Points what keeps its own state (the slider, the action panel) at the
+    /// draft. Everything else reads the draft on every render.
     fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = self.draft else {
+        let Some(draft) = self.draft() else {
             return;
         };
         let brightness = f32::from(draft.function.led.brightness);
         self.brightness
             .update(cx, |s, cx| s.set_value(brightness, window, cx));
-        let choices = model::button_choices();
-        for (i, picker) in self.pickers.iter().enumerate() {
-            // Keyboard remaps are not in the list; the picker then shows its
-            // placeholder, which names the current mapping.
-            let index = choices
-                .iter()
-                .position(|c| *c == draft.button(i))
-                .map(IndexPath::new);
-            picker.update(cx, |p, cx| p.set_selected_index(index, window, cx));
+        if self.recorder.is_none() {
+            self.kind = ActionKind::of(draft.button(self.button));
         }
     }
 
     pub fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ProfileSettings)) {
-        if let Some(draft) = self.draft.as_mut() {
-            f(draft);
-            self.last_outcome = None;
-            cx.notify();
+        let (Some(i), Some(base)) = (self.edit_index(), self.settings()) else {
+            return;
+        };
+        let before = self.edits[i].unwrap_or(Edit { base, edited: base });
+        let mut after = before;
+        f(&mut after.edited);
+        if after == before {
+            return;
         }
+        self.edits[i] = (after.edited != after.base).then_some(after);
+        self.last_outcome = None;
+        cx.notify();
     }
 
     pub fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft = self.snapshot.as_ref().and_then(|s| s.settings);
+        if let Some(i) = self.edit_index() {
+            self.edits[i] = None;
+        }
         self.last_outcome = None;
+        self.stop_recording();
         self.sync_controls(window, cx);
+        cx.notify();
+    }
+
+    fn select_button(&mut self, button: usize, cx: &mut Context<Self>) {
+        self.button = button;
+        self.stop_recording();
+        if let Some(draft) = self.draft() {
+            self.kind = ActionKind::of(draft.button(button));
+        }
+        cx.notify();
+    }
+
+    fn pick_kind(&mut self, kind: ActionKind, window: &mut Window, cx: &mut Context<Self>) {
+        let button = self.button;
+        self.stop_recording();
+        self.kind = kind;
+        match kind {
+            ActionKind::Default => self.edit(cx, |d| d.set_button(button, ButtonChoice::Default)),
+            ActionKind::Off => self.edit(cx, |d| d.set_button(button, ButtonChoice::Off)),
+            ActionKind::Keyboard => {
+                let has_one = self
+                    .draft()
+                    .is_some_and(|d| ActionKind::of(d.button(button)) == ActionKind::Keyboard);
+                if !has_one {
+                    self.start_recording(window, cx);
+                }
+            }
+            // These wait for a pick from their list.
+            ActionKind::Mouse | ActionKind::Media => {}
+        }
+        cx.notify();
+    }
+
+    /// Takes the next key press, whatever it would otherwise do in the
+    /// window, as the selected button's shortcut.
+    fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_error = None;
+        // Away from the button just pressed, or Space's key-up would press
+        // it again.
+        window.focus(&self.focus, cx);
+        let view = cx.weak_entity();
+        self.recorder = Some(cx.intercept_keystrokes(move |event, _, cx| {
+            cx.stop_propagation();
+            view.update(cx, |view, cx| view.record(&event.keystroke, cx))
+                .ok();
+        }));
+        cx.notify();
+    }
+
+    fn stop_recording(&mut self) {
+        self.recorder = None;
+        self.record_error = None;
+    }
+
+    fn record(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        if self.recorder.is_none() || keys::is_bare_modifier(keystroke) {
+            return;
+        }
+        match keys::shortcut(keystroke) {
+            Some(action) => {
+                let button = self.button;
+                self.stop_recording();
+                self.edit(cx, |d| d.set_button(button, ButtonChoice::Remap(action)));
+            }
+            None => {
+                self.record_error = Some(format!(
+                    "\u{201c}{}\u{201d} cannot be recorded. Try another key.",
+                    keystroke.key
+                ))
+            }
+        }
         cx.notify();
     }
 
     /// Frames for the pending edits, or why they cannot be built.
     fn pending(&self) -> Result<(ProfileSlot, Vec<inzone_core::frame::Frame>), String> {
         let snap = self.snapshot.as_ref().ok_or("nothing loaded")?;
-        let (Some(before), Some(after)) = (snap.settings, self.draft) else {
+        let (Some(before), Some(after)) = (snap.settings, self.draft()) else {
             return Err("nothing loaded".into());
         };
         let frames = before
@@ -193,20 +313,23 @@ impl SettingsView {
             }
         };
         let save = self.save_after_apply;
-        self.run_write(slot, window, cx, move |d, allowed| {
+        self.run_write(slot, self.draft(), window, cx, move |d, allowed| {
             device::apply(d, allowed, slot, &frames, save)
         });
     }
 
     pub fn activate(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_write(slot, window, cx, move |d, allowed| {
+        self.run_write(slot, None, window, cx, move |d, allowed| {
             device::activate(d, allowed, slot)
         });
     }
 
+    /// `applied` is what the mouse holds once the write has gone through, for
+    /// a write that sends the user's changes.
     fn run_write(
         &mut self,
         slot: ProfileSlot,
+        applied: Option<ProfileSettings>,
         window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&dyn device::Device, bool) -> anyhow::Result<Outcome> + Send + 'static,
@@ -225,8 +348,13 @@ impl SettingsView {
                         view.last_outcome = Some(outcome);
                         view.error = None;
                         if sent {
-                            // Show what the mouse now reports, not what we
-                            // asked for.
+                            // What was sent is no longer a change, so the
+                            // read below shows what the mouse made of it, not
+                            // what we asked for. Edits made since stay.
+                            let edit = &mut view.edits[usize::from(slot.get()) - 1];
+                            if let (Some(edit), Some(applied)) = (edit.as_mut(), applied) {
+                                edit.base = applied;
+                            }
                             view.load(Some(slot), window, cx);
                         }
                     }
@@ -241,102 +369,67 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body: AnyElement = match (&self.snapshot, self.draft) {
-            (None, _) if self.busy => {
-                notice("Reading the mouse…", cx.theme().muted_foreground).into_any_element()
-            }
-            (None, _) => self.render_unreachable(cx).into_any_element(),
-            (Some(snap), None) => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(self.render_header(snap, cx))
-                .child(notice(
-                    if snap.wireless_connected == Some(false) {
-                        "The dongle cannot see the mouse. Turn the mouse on, then press Reload."
-                    } else {
-                        "The mouse answered, but not with its settings. Press Reload to try again."
-                    },
-                    cx.theme().warning,
-                ))
-                .into_any_element(),
-            (Some(snap), Some(draft)) => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(self.render_header(snap, cx))
-                .child(self.render_profiles(snap, cx))
-                .child(self.render_sensor(snap, &draft, cx))
-                .child(self.render_led(&draft, cx))
-                .child(self.render_buttons(&draft))
-                .into_any_element(),
-        };
-
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let wide = viewport.width >= px(WIDE.0) && viewport.height >= px(WIDE.1);
+        let root = div()
             .id("root")
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .text_sm()
-            .child(self.render_write_banner(cx))
-            .child(
-                div()
-                    .id("body")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .child(body),
-            )
-            .child(self.render_footer(cx))
+            .bg(rgb(0x0f1215))
+            .text_color(theme::text())
+            .text_sm();
+
+        let (Some(snap), draft) = (self.snapshot.clone(), self.draft()) else {
+            return if self.busy {
+                root.child(message("Reading the mouse…", None, None))
+            } else {
+                root.child(self.render_unreachable(cx))
+            };
+        };
+        let body: AnyElement = match draft {
+            Some(draft) if wide => self
+                .render_wide(&snap, &draft, viewport, cx)
+                .into_any_element(),
+            Some(draft) => self.render_narrow(&snap, &draft, cx).into_any_element(),
+            None => {
+                let (title, detail) = if snap.wireless_connected == Some(false) {
+                    (
+                        "The dongle cannot see the mouse",
+                        "Turn the mouse on, then press Reload. Changes you have not applied are kept.",
+                    )
+                } else {
+                    (
+                        "The mouse answered, but not with its settings",
+                        "Press Reload to try again.",
+                    )
+                };
+                message(title, Some(detail.into()), None).into_any_element()
+            }
+        };
+        root.child(self.render_header(&snap, wide, cx))
+            .child(body)
+            .child(self.render_footer(wide, cx))
     }
 }
 
 impl SettingsView {
-    fn render_write_banner(&self, cx: &Context<Self>) -> impl IntoElement {
-        let (text, color) = if self.device.writes_allowed() {
-            (
-                "Writes are ON: Apply sends to the mouse. The byte layouts have not been checked on a real Mouse-A.",
-                cx.theme().warning,
-            )
-        } else {
-            (
-                "Writes are locked: Apply only shows the bytes it would send. Start with --allow-write to send them.",
-                cx.theme().muted_foreground,
-            )
-        };
-        div()
-            .px_4()
-            .py_2()
-            .bg(cx.theme().group_box)
-            .text_xs()
-            .text_color(color)
-            .child(text)
+    fn render_unreachable(&self, cx: &Context<Self>) -> Div {
+        let retry = Button::new("retry")
+            .primary()
+            .label("Try again")
+            .on_click(cx.listener(|this, _, window, cx| this.load(None, window, cx)));
+        let error = self.error.clone().unwrap_or_default();
+        message(
+            "Cannot read a mouse",
+            Some(format!("{error}\nTo look around without one, start with --fake wired.").into()),
+            Some(retry.into_any_element()),
+        )
     }
 
-    fn render_unreachable(&self, cx: &Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(notice(
-                self.error
-                    .clone()
-                    .unwrap_or_else(|| "No mouse yet.".to_owned()),
-                cx.theme().danger,
-            ))
-            .child(
-                div().flex().child(
-                    Button::new("retry")
-                        .label("Try again")
-                        .on_click(cx.listener(|this, _, window, cx| this.load(None, window, cx))),
-                ),
-            )
-    }
-
-    fn render_header(&self, snap: &Snapshot, cx: &Context<Self>) -> impl IntoElement {
+    fn render_header(&self, snap: &Snapshot, wide: bool, cx: &Context<Self>) -> Div {
         let link = match snap.link {
             Some(Link::Wired) => "cable",
             Some(Link::Dongle) => "dongle",
@@ -355,97 +448,570 @@ impl SettingsView {
             Some(format!("firmware {}", snap.info.firmware)),
             power,
         ];
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
+        let about = div()
+            .flex_none()
+            .max_w(px(420.))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_lg().child("INZONE Mouse-A"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(facts.into_iter().flatten().collect::<Vec<_>>().join(" · ")),
-                    ),
+                    .text_base()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("INZONE Mouse-A"),
             )
             .child(
-                Button::new("reload")
-                    .label("Reload")
-                    .loading(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let slot = this.snapshot.as_ref().map(|s| s.slot);
-                        this.load(slot, window, cx)
-                    })),
-            )
+                hint(facts.into_iter().flatten().collect::<Vec<_>>().join(" · "))
+                    .whitespace_nowrap()
+                    .text_ellipsis(),
+            );
+        let reload = Button::new("reload")
+            .label("Reload")
+            .loading(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| {
+                let slot = this.snapshot.as_ref().map(|s| s.slot);
+                this.load(slot, window, cx)
+            }));
+        let profiles = self.render_profiles(snap, cx);
+        let bar = div().flex_none().border_b_1().border_color(theme::line());
+        if wide {
+            bar.h(px(64.))
+                .px_6()
+                .flex()
+                .items_center()
+                .gap_6()
+                .child(about)
+                .child(profiles.flex_1().justify_center())
+                .child(reload)
+        } else {
+            bar.px_5()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(about)
+                        .child(reload),
+                )
+                .child(profiles)
+        }
     }
 
-    fn render_profiles(&self, snap: &Snapshot, cx: &Context<Self>) -> impl IntoElement {
+    fn render_profiles(&self, snap: &Snapshot, cx: &Context<Self>) -> Div {
         let active = snap.info.current_profile;
-        let tabs = snap.profiles.iter().map(|p| {
+        let shown = snap.slot;
+        let tabs = snap.profiles.iter().enumerate().map(|(i, p)| {
             let n = p.slot.get();
+            let slot = p.slot;
             let mut label = if p.name.is_empty() {
                 format!("Profile {n}")
             } else {
                 format!("{n}. {}", p.name)
             };
-            if n == active {
-                label.push_str(" ●");
-            }
             if !p.enabled {
                 label.push_str(" (disabled)");
             }
-            Tab::new().label(label)
+            let long = label.chars().count() > 14;
+            let selected = slot == shown;
+            Button::new(("profile", i))
+                .ghost()
+                .label(label)
+                .selected(selected)
+                .toggled(selected)
+                .h(px(36.))
+                // Long names give way first, so short ones stay readable.
+                .when(long, |b| b.min_w(px(90.)).max_w(px(280.)).flex_shrink(1.))
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .when(selected, |b| {
+                    b.bg(theme::accent_bg())
+                        .border_color(theme::accent())
+                        .text_color(theme::accent_text())
+                })
+                .when(n == active, |b| {
+                    b.child(
+                        Tag::custom(theme::accent_bg(), theme::accent_text(), theme::accent())
+                            .child("In use"),
+                    )
+                })
+                .when(self.edits[i].is_some(), |b| b.child(pending_dot()))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open_profile(slot, window, cx)),
+                )
         });
-        let selected = snap
-            .profiles
-            .iter()
-            .position(|p| p.slot == snap.slot)
-            .unwrap_or(0);
-        let slots: Vec<ProfileSlot> = snap.profiles.iter().map(|p| p.slot).collect();
-        let shown = snap.slot;
-
-        let mut content = div().flex().flex_col().gap_3().child(
-            TabBar::new("profiles")
-                .segmented()
-                .selected_index(selected)
-                .children(tabs)
-                .on_click(cx.listener(move |this, ix: &usize, window, cx| {
-                    if let Some(slot) = slots.get(*ix) {
-                        this.load(Some(*slot), window, cx);
-                    }
-                })),
-        );
-        if shown.get() != active {
-            content =
-                content.child(
-                    div().flex().child(
-                        Button::new("activate")
-                            .label(format!("Make profile {} active", shown.get()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(tabs)
+            .when(shown.get() != active, |d| {
+                d.child(
+                    Button::new("activate")
+                        .label("Make active")
+                        .ml_2()
+                        .disabled(self.busy)
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| {
                                 this.activate(shown, window, cx)
-                            })),
+                            }),
+                        ),
+                )
+            })
+    }
+
+    fn render_wide(
+        &self,
+        snap: &Snapshot,
+        draft: &ProfileSettings,
+        viewport: Size<Pixels>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let side = if viewport.width < px(1360.) {
+            460.
+        } else {
+            500.
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_stage(draft, viewport, side, cx))
+                    .child(self.render_action(draft, false, cx)),
+            )
+            .child(
+                div()
+                    .id("settings")
+                    .w(px(side))
+                    .flex_none()
+                    .overflow_y_scroll()
+                    .border_l_1()
+                    .border_color(theme::line())
+                    .bg(theme::panel())
+                    .child(self.render_sensor(snap, draft, false, cx).p_6().gap_5())
+                    .child(
+                        self.render_led(draft, false, cx)
+                            .p_6()
+                            .gap_5()
+                            .border_t_1()
+                            .border_color(theme::line()),
                     ),
+            )
+    }
+
+    fn render_narrow(
+        &self,
+        snap: &Snapshot,
+        draft: &ProfileSettings,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        const SCALE: f32 = 0.6;
+        let rows = (0..BUTTONS.len()).map(|i| {
+            let colors = self.button_colors(i, draft);
+            Button::new(("button", i))
+                .h(px(46.))
+                .w_full()
+                .px_3()
+                .bg(colors.0)
+                .border_color(colors.1)
+                .selected(self.button == i)
+                .toggled(self.button == i)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(badge(i))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(theme::muted())
+                                .child(BUTTON_LABELS[i]),
+                        )
+                        .child(
+                            div()
+                                .text_color(colors.2)
+                                .child(model::describe(draft.button(i))),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select_button(i, cx)))
+        });
+        // The numbers that match the picture to the list.
+        const BADGES: [(f32, f32); 5] = [
+            (84., 120.),
+            (196., 120.),
+            (140., 95.),
+            (0., 316.),
+            (0., 252.),
+        ];
+        let look = self.look(draft);
+        let picture = div()
+            .relative()
+            .flex_none()
+            .ml_4()
+            .w(px(picture::ART.0 * SCALE))
+            .h(px(picture::ART.1 * SCALE))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        picture::paint_mouse(bounds.origin, SCALE, &look, window)
+                    },
+                )
+                .size_full(),
+            )
+            .children(BADGES.into_iter().enumerate().map(|(i, (x, y))| {
+                badge(i)
+                    .absolute()
+                    .left(px(x * SCALE - 10.))
+                    .top(px(y * SCALE - 10.))
+            }))
+            .children(self.hit_areas((0., 0.), SCALE, cx));
+        div()
+            .id("body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_8()
+                    .px_5()
+                    .py_3()
+                    .child(picture)
+                    .child(div().flex_1().flex().flex_col().gap_2().children(rows)),
+            )
+            .child(self.render_action(draft, true, cx))
+            .child(
+                self.render_sensor(snap, draft, true, cx)
+                    .px_5()
+                    .py_4()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(theme::line()),
+            )
+            .child(
+                self.render_led(draft, true, cx)
+                    .px_5()
+                    .py_4()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(theme::line()),
+            )
+    }
+
+    /// Background, border and text of a button's entry.
+    fn button_colors(&self, i: usize, draft: &ProfileSettings) -> (Hsla, Hsla, Hsla) {
+        let selected = self.button == i;
+        if self.button_pending(i, draft) {
+            let border = if selected {
+                theme::pending()
+            } else {
+                theme::pending().opacity(0.5)
+            };
+            (theme::pending_bg(), border, theme::pending_text())
+        } else if selected {
+            (theme::accent_bg(), theme::accent(), theme::accent_text())
+        } else {
+            (theme::panel(), theme::line(), theme::text())
+        }
+    }
+
+    fn button_pending(&self, i: usize, draft: &ProfileSettings) -> bool {
+        self.settings()
+            .is_some_and(|s| s.button(i) != draft.button(i))
+    }
+
+    fn look(&self, draft: &ProfileSettings) -> Look {
+        let led = draft.function.led;
+        let color: Hsla = rgb(led_rgb(&led)).into();
+        let mut pending = [false; 5];
+        for (i, p) in pending.iter_mut().enumerate() {
+            *p = self.button_pending(i, draft);
+        }
+        Look {
+            selected: self.button,
+            hovered: self.hovered,
+            pending,
+            // A dim LED still has to be seen on the dark picture.
+            led: color.opacity(0.25 + 0.75 * f32::from(led.brightness) / 100.),
+        }
+    }
+
+    /// Invisible elements over the picture that select the button they cover.
+    fn hit_areas(
+        &self,
+        origin: (f32, f32),
+        scale: f32,
+        cx: &Context<Self>,
+    ) -> Vec<impl IntoElement> {
+        picture::HIT_AREAS
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y, w, h))| {
+                div()
+                    .id(("picture", i))
+                    .absolute()
+                    .left(px(origin.0 + x * scale))
+                    .top(px(origin.1 + y * scale))
+                    .w(px(w * scale))
+                    .h(px(h * scale))
+                    .cursor_pointer()
+                    .occlude()
+                    .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        if *on {
+                            this.hovered = Some(i);
+                        } else if this.hovered == Some(i) {
+                            this.hovered = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_button(i, cx)))
+                    .test_support()
+            })
+            .collect()
+    }
+
+    /// The picture with a label for each button around it.
+    fn render_stage(
+        &self,
+        draft: &ProfileSettings,
+        viewport: Size<Pixels>,
+        side: f32,
+        cx: &Context<Self>,
+    ) -> Div {
+        // The real size is only known once the frame is laid out; the first
+        // frame uses a guess.
+        let guess = size(viewport.width - px(side), viewport.height - px(260.));
+        let layout = StageLayout::new(self.stage.unwrap_or(guess));
+        let look = self.look(draft);
+        let view = cx.weak_entity();
+        let known = self.stage;
+        let base = self.settings();
+        let labels = (0..BUTTONS.len()).map(|i| {
+            let (x, y) = layout.callouts[i];
+            let colors = self.button_colors(i, draft);
+            let was = base
+                .filter(|s| s.button(i) != draft.button(i))
+                .map(|s| format!("was {}", model::describe(s.button(i))));
+            Button::new(("button", i))
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(layout.callout_width))
+                .h(px(picture::CALLOUT_HEIGHT))
+                .px_3()
+                .bg(colors.0)
+                .border_color(colors.1)
+                .selected(self.button == i)
+                .toggled(self.button == i)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .child(BUTTON_LABELS[i])
+                                .children(was.map(|was| {
+                                    div()
+                                        .min_w_0()
+                                        .text_ellipsis()
+                                        .text_color(theme::pending_text())
+                                        .child(was)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_ellipsis()
+                                .text_color(colors.2)
+                                .child(model::describe(draft.button(i))),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select_button(i, cx)))
+        });
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        if known != Some(bounds.size) {
+                            let area = bounds.size;
+                            window.defer(cx, move |_, cx| {
+                                view.update(cx, |view, cx| {
+                                    view.stage = Some(area);
+                                    cx.notify();
+                                })
+                                .ok();
+                            });
+                        }
+                    },
+                    move |bounds, _, window, _| layout.paint(bounds.origin, &look, window),
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .children(self.hit_areas(layout.origin, layout.scale, cx))
+            .children(labels)
+    }
+
+    /// What the selected button does, and the other things it could do.
+    fn render_action(&self, draft: &ProfileSettings, narrow: bool, cx: &Context<Self>) -> Div {
+        let button = self.button;
+        let current = draft.button(button);
+        let pending = self.button_pending(button, draft);
+        let kinds = segmented(
+            "kind",
+            ActionKind::ALL.map(|k| (k.label().into(), k == self.kind)),
+            // Amber only once the choice is made, not while looking around.
+            pending && ActionKind::of(current) == self.kind,
+            |this, i, window, cx| this.pick_kind(ActionKind::ALL[i], window, cx),
+            cx,
+        );
+        let options: AnyElement = match self.kind {
+            ActionKind::Default => {
+                hint("Works the way the mouse came from the factory.").into_any_element()
+            }
+            ActionKind::Off => hint("Pressing it does nothing.").into_any_element(),
+            ActionKind::Mouse | ActionKind::Media => div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(
+                    self.kind
+                        .choices()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, choice)| {
+                            let on = choice == current;
+                            Button::new(("choice", i))
+                                .label(model::describe(choice))
+                                .selected(on)
+                                .toggled(on)
+                                .when(on, |b| {
+                                    let (bg, border, text) = picked(pending);
+                                    b.bg(bg).border_color(border).text_color(text)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.edit(cx, |d| d.set_button(button, choice));
+                                    cx.notify();
+                                }))
+                        }),
+                )
+                .into_any_element(),
+            ActionKind::Keyboard => self.render_shortcut(current, cx).into_any_element(),
+        };
+        div()
+            .flex_none()
+            .map(|d| if narrow { d.px_5() } else { d.px_6() })
+            .py_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .border_t_1()
+            .border_color(theme::line())
+            .bg(theme::panel())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(heading(format!("{} does", BUTTON_LABELS[button])).whitespace_nowrap())
+                    .child(kinds),
+            )
+            .child(
+                div()
+                    .min_h(px(CONTROL_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .child(options),
+            )
+    }
+
+    fn render_shortcut(&self, current: ButtonChoice, cx: &Context<Self>) -> Div {
+        let row = div().flex().items_center().gap_3();
+        if self.recorder.is_some() {
+            return row
+                .child(
+                    div()
+                        .px_3()
+                        .h(px(CONTROL_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::accent())
+                        .child(match &self.record_error {
+                            Some(err) => err.clone(),
+                            None => "Press the keys you want, Esc included".to_owned(),
+                        }),
+                )
+                .child(
+                    Button::new("record-cancel")
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let button = this.button;
+                            this.select_button(button, cx)
+                        })),
                 );
         }
-        section(
-            "Profile",
-            content.child(hint(
-                "● is the profile in use. Settings below belong to the selected tab.",
-                cx,
-            )),
+        let keys = match current {
+            ButtonChoice::Remap(KeyAction::Keyboard { modifiers, usage }) => {
+                keys::parts(modifiers, usage)
+            }
+            _ => Vec::new(),
+        };
+        row.when(!keys.is_empty(), |d| {
+            d.child(
+                div()
+                    .id("shortcut")
+                    .flex()
+                    .gap_1()
+                    .children(keys.into_iter().map(|k| Kbd::label(k).outline())),
+            )
+        })
+        .child(
+            Button::new("record")
+                .label("Record a shortcut")
+                .on_click(cx.listener(|this, _, window, cx| this.start_recording(window, cx))),
         )
+    }
+
+    /// Whether the value `get` picks out has an unapplied change.
+    fn changed<T: PartialEq>(
+        &self,
+        draft: &ProfileSettings,
+        get: impl Fn(&ProfileSettings) -> T,
+    ) -> bool {
+        self.settings().is_some_and(|s| get(&s) != get(draft))
     }
 
     fn render_sensor(
         &self,
         snap: &Snapshot,
         draft: &ProfileSettings,
+        narrow: bool,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let f = draft.function;
         let dpi = u32::from(f.dpi.get());
         let step = u32::from(DPI_STEP);
@@ -456,333 +1022,483 @@ impl SettingsView {
                 }
             })
         };
-
-        let dpi_row = div()
+        let dpi_changed = self.changed(draft, |s| s.function.dpi);
+        let stepper = div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
             .child(
                 Button::new("dpi-down")
                     .label("−")
+                    .accessibility_label("Lower DPI")
                     .on_click(set_dpi(dpi.saturating_sub(step).max(u32::from(MIN_DPI)))),
             )
             .child(
                 div()
-                    .w(px(64.))
+                    .min_w(px(if narrow { 64. } else { 96. }))
                     .text_center()
-                    .text_lg()
+                    .map(|d| if narrow { d.text_xl() } else { d.text_3xl() })
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .when(dpi_changed, |d| d.text_color(theme::pending_text()))
                     .child(dpi.to_string()),
             )
             .child(
                 Button::new("dpi-up")
                     .label("+")
+                    .accessibility_label("Raise DPI")
                     .on_click(set_dpi((dpi + step).min(u32::from(MAX_DPI)))),
-            )
-            .child(
-                ButtonGroup::new("dpi-presets")
-                    .children(DPI_PRESETS.iter().enumerate().map(|(i, &v)| {
-                        Button::new(("dpi-preset", i))
-                            .label(v.to_string())
-                            .selected(dpi == v)
-                    }))
-                    .on_click(cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                        if let Some(dpi) = picked
-                            .first()
-                            .and_then(|i| DPI_PRESETS.get(*i))
-                            .and_then(|v| Dpi::new(*v).ok())
-                        {
-                            this.edit(cx, |d| d.function.dpi = dpi);
-                        }
-                    })),
             );
+        let presets = segmented(
+            "dpi-preset",
+            DPI_PRESETS.map(|v| (v.to_string().into(), dpi == v)),
+            dpi_changed,
+            |this, i, _, cx| {
+                if let Ok(dpi) = Dpi::new(DPI_PRESETS[i]) {
+                    this.edit(cx, |d| d.function.dpi = dpi);
+                }
+            },
+            cx,
+        );
 
         let wired = snap.link == Some(Link::Wired);
-        let rates = ButtonGroup::new("rates")
-            .children(PollingRate::ALL.into_iter().enumerate().map(|(i, rate)| {
-                let label = if wired && rate.hz() > 1000 {
-                    format!("{} Hz *", rate.hz())
-                } else {
-                    format!("{} Hz", rate.hz())
-                };
-                Button::new(("rate", i))
-                    .label(label)
-                    .selected(f.polling_rate == rate)
-            }))
-            .on_click(cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                if let Some(&rate) = picked.first().and_then(|i| PollingRate::ALL.get(*i)) {
-                    this.edit(cx, |d| d.function.polling_rate = rate);
-                }
-            }));
+        let rates = segmented(
+            "rate",
+            PollingRate::ALL.map(|rate| {
+                let star = if wired && rate.hz() > 1000 { "*" } else { "" };
+                (
+                    format!("{} Hz{star}", rate.hz()).into(),
+                    f.polling_rate == rate,
+                )
+            }),
+            self.changed(draft, |s| s.function.polling_rate),
+            |this, i, _, cx| {
+                this.edit(cx, |d| d.function.polling_rate = PollingRate::ALL[i]);
+            },
+            cx,
+        );
+        let rate_note = wired.then(|| hint("* Sony lists 1000 Hz as the maximum on the cable."));
 
-        let lift = ButtonGroup::new("lift")
-            .children(LIFT_OFFS.iter().enumerate().map(|(i, &(value, label))| {
-                Button::new(("lift", i))
-                    .label(label)
-                    .selected(f.lift_off == value)
-            }))
-            .on_click(cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                if let Some(&(value, _)) = picked.first().and_then(|i| LIFT_OFFS.get(*i)) {
-                    this.edit(cx, |d| d.function.lift_off = value);
-                }
-            }));
-
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(labelled("DPI", dpi_row, cx))
-            .child(labelled("Polling rate", rates, cx));
-        if wired {
-            content = content.child(hint(
-                "* Sony lists 1000 Hz as the maximum on the cable.",
+        let lift = div()
+            .w(px(if narrow { 260. } else { 220. }))
+            .child(segmented(
+                "lift",
+                LIFT_OFFS.map(|(value, label)| (label.into(), f.lift_off == value)),
+                self.changed(draft, |s| s.function.lift_off),
+                |this, i, _, cx| this.edit(cx, |d| d.function.lift_off = LIFT_OFFS[i].0),
                 cx,
             ));
-        }
-        let content = content
-            .child(labelled("Lift-off", lift, cx))
-            .child(labelled(
-                "Motion sync",
-                Switch::new("motion-sync")
-                    .checked(f.motion_sync)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        let on = *on;
-                        this.edit(cx, |d| d.function.motion_sync = on)
-                    })),
-                cx,
-            ))
-            .child(labelled(
-                "Angle snap",
-                Switch::new("angle-snap")
-                    .checked(f.angle_snap)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        let on = *on;
-                        this.edit(cx, |d| d.function.angle_snap = on)
-                    })),
-                cx,
-            ))
-            .child(hint(
-                "One DPI per profile: the protocol has no DPI stages.",
-                cx,
-            ));
-        section("Sensor", content)
+        let motion = Switch::new("motion-sync")
+            .accessibility_label("Motion sync")
+            .checked(f.motion_sync)
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                let on = *on;
+                this.edit(cx, |d| d.function.motion_sync = on)
+            }));
+        let angle = Switch::new("angle-snap")
+            .accessibility_label("Angle snap")
+            .checked(f.angle_snap)
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                let on = *on;
+                this.edit(cx, |d| d.function.angle_snap = on)
+            }));
+
+        let rate_changed = self.changed(draft, |s| s.function.polling_rate);
+        let lift_changed = self.changed(draft, |s| s.function.lift_off);
+        let motion_changed = self.changed(draft, |s| s.function.motion_sync);
+        let angle_changed = self.changed(draft, |s| s.function.angle_snap);
+        let content = div().flex().flex_col().child(heading("Sensor"));
+        let content = if narrow {
+            content
+                .child(row(
+                    "DPI",
+                    dpi_changed,
+                    narrow,
+                    div()
+                        .flex_1()
+                        .flex()
+                        .gap_3()
+                        .items_center()
+                        .child(stepper)
+                        .child(div().flex_1().child(presets)),
+                ))
+                .child(row(
+                    "Polling rate",
+                    rate_changed,
+                    narrow,
+                    div().flex_1().child(rates),
+                ))
+                .children(rate_note)
+        } else {
+            content
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(row("DPI", dpi_changed, narrow, stepper))
+                        .child(presets),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(label("Polling rate", rate_changed))
+                        .child(rates)
+                        .children(rate_note),
+                )
+        };
+        content
+            .child(row("Lift-off", lift_changed, narrow, lift))
+            .child(row("Motion sync", motion_changed, narrow, motion))
+            .child(row("Angle snap", angle_changed, narrow, angle))
     }
 
-    fn render_led(&self, draft: &ProfileSettings, cx: &Context<Self>) -> impl IntoElement {
+    fn render_led(&self, draft: &ProfileSettings, narrow: bool, cx: &Context<Self>) -> Div {
         let led = draft.function.led;
-        let current =
-            (u32::from(led.red) << 16) | (u32::from(led.green) << 8) | u32::from(led.blue);
-        let ring = cx.theme().foreground;
-        let swatches = LED_PRESETS.iter().enumerate().map(|(i, &color)| {
-            div()
-                .id(("led", i))
-                .size(px(24.))
-                .rounded_md()
-                .bg(rgb(color))
-                .border_2()
-                .border_color(if current == color {
-                    ring
-                } else {
-                    Hsla::transparent_black()
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.edit(cx, |d| {
-                        d.function.led = Led {
-                            brightness: d.function.led.brightness,
-                            red: (color >> 16) as u8,
-                            green: (color >> 8) as u8,
-                            blue: color as u8,
-                        }
+        let current = led_rgb(&led);
+        let swatches = LED_PRESETS
+            .into_iter()
+            .enumerate()
+            .map(|(i, (color, name))| {
+                Button::new(("led", i))
+                    .accessibility_label(name)
+                    // Only the kit's look for "selected": it leaves the
+                    // swatch's own colour alone under the pointer.
+                    .selected(true)
+                    .toggled(current == color)
+                    .size(px(26.))
+                    .p_0()
+                    .rounded(px(6.))
+                    .bg(rgb(color))
+                    .border_2()
+                    .border_color(if current == color {
+                        theme::accent()
+                    } else {
+                        theme::line()
                     })
-                }))
-        });
-        let content = div()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit(cx, |d| {
+                            d.function.led = Led {
+                                brightness: d.function.led.brightness,
+                                red: (color >> 16) as u8,
+                                green: (color >> 8) as u8,
+                                blue: color as u8,
+                            }
+                        })
+                    }))
+            });
+        let colour_changed = self.changed(draft, |s| led_rgb(&s.function.led));
+        let brightness_changed = self.changed(draft, |s| s.function.led.brightness);
+        div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(labelled(
+            .child(heading("Status LED"))
+            .child(row(
                 "Colour",
+                colour_changed,
+                narrow,
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .children(swatches)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("#{current:06x}")),
-                    ),
-                cx,
+                    .child(hint(format!("#{current:06x}"))),
             ))
-            .child(labelled(
+            .child(row(
                 "Brightness",
+                brightness_changed,
+                narrow,
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().w(px(240.)).child(Slider::new(&self.brightness)))
-                    .child(format!("{}%", led.brightness)),
-                cx,
-            ));
-        section("Status LED", content)
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(Slider::new(&self.brightness).accessibility_label("Brightness")),
+                    )
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .child(format!("{}%", led.brightness)),
+                    ),
+            ))
     }
 
-    fn render_buttons(&self, draft: &ProfileSettings) -> impl IntoElement {
-        let rows = BUTTONS.iter().enumerate().map(|(i, name)| {
-            let current = draft.button(i);
-            let placeholder = match current {
-                ButtonChoice::Remap(_) => model::describe(current),
-                _ => String::new(),
-            };
+    /// One line on where things stand, most pressing first.
+    fn render_status(&self) -> Option<AnyElement> {
+        let line = |text: String, color: Hsla| {
             div()
+                .id("status")
+                .text_color(color)
+                .child(text)
+                .into_any_element()
+        };
+        if let Some(err) = &self.error {
+            return Some(line(err.clone(), rgb(0xff9b8f).into()));
+        }
+        match &self.last_outcome {
+            Some(Outcome::Preview { frames, then_save }) => {
+                let save = if *then_save {
+                    " | then save the profile"
+                } else {
+                    ""
+                };
+                return Some(line(
+                    format!("Not sent. Would send: {}{save}", frames.join(" | ")),
+                    theme::text(),
+                ));
+            }
+            Some(Outcome::Sent { frames, saved }) => {
+                let save = if *saved { ", profile saved" } else { "" };
+                return Some(line(
+                    format!("Sent {frames} frame(s), all acknowledged{save}."),
+                    rgb(0x8fe0a8).into(),
+                ));
+            }
+            None => {}
+        }
+        let changes = self.settings()?.changes_to(&self.draft()?);
+        let summary = match changes.as_slice() {
+            [] => return None,
+            [one] => div()
+                .flex()
+                .gap_2()
+                .child(div().text_color(theme::muted()).child(one.what))
+                .child(one.from.clone())
+                .child(div().text_color(theme::muted()).child("→"))
+                .child(
+                    div()
+                        .text_color(theme::pending_text())
+                        .child(one.to.clone()),
+                ),
+            many => div()
+                .min_w_0()
+                .text_ellipsis()
+                .child(many.iter().map(|c| c.what).collect::<Vec<_>>().join(", ")),
+        };
+        let count = match changes.len() {
+            1 => "1 change".to_owned(),
+            n => format!("{n} changes"),
+        };
+        Some(
+            div()
+                .id("status")
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().w(px(110.)).child(capitalize(name)))
                 .child(
-                    div().w(px(260.)).child(
-                        Select::new(&self.pickers[i])
-                            .id(("button", i))
-                            .placeholder(placeholder),
-                    ),
+                    Tag::custom(theme::pending_bg(), theme::pending_text(), theme::pending())
+                        .child(count),
                 )
-        });
-        section(
-            "Buttons",
-            div().flex().flex_col().gap_2().children(rows).child(
-                div().text_xs().opacity(0.7).child(
-                    "Keyboard shortcuts show here but are set with the CLI for now: inzone set button side1 key:ctrl+c",
-                ),
-            ),
+                .child(summary)
+                .into_any_element(),
         )
     }
 
-    fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let count = self.pending().map(|(_, f)| f.len()).unwrap_or(0);
-        let status: Option<(String, Hsla)> = if let Some(err) = &self.error {
-            Some((err.clone(), theme.danger))
-        } else if let Some(outcome) = &self.last_outcome {
-            Some(match outcome {
-                Outcome::Preview { frames, then_save } => (
-                    format!(
-                        "Not sent. Would send: {}{}",
-                        frames.join(" | "),
-                        if *then_save {
-                            " | then save the profile"
-                        } else {
-                            ""
-                        }
-                    ),
-                    theme.muted_foreground,
-                ),
-                Outcome::Sent { frames, saved } => (
-                    format!(
-                        "Sent {frames} frame(s), all acknowledged{}.",
-                        if *saved { ", profile saved" } else { "" }
-                    ),
-                    theme.success,
-                ),
-            })
-        } else if count > 0 {
-            Some((
-                format!("{count} change(s) not applied"),
-                theme.muted_foreground,
-            ))
+    fn render_footer(&self, wide: bool, cx: &Context<Self>) -> Div {
+        let writes = self.device.writes_allowed();
+        let mode = if writes {
+            hint("Writes are on: Apply sends to the mouse. The bytes have not been checked on a real Mouse-A.")
+                .text_color(theme::pending_text())
         } else {
-            None
+            hint("Locked: nothing is sent. Start with --allow-write to send.")
         };
-
+        let save = Switch::new("save-after")
+            .checked(self.save_after_apply)
+            .label("Also save to onboard memory")
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                this.save_after_apply = *on;
+                cx.notify();
+            }));
         let dirty = self.dirty();
-        div()
+        let actions = div()
+            .flex()
+            .flex_none()
+            .gap_2()
+            .child(
+                Button::new("discard")
+                    .label("Discard")
+                    .disabled(!dirty)
+                    .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))),
+            )
+            .child(
+                Button::new("apply")
+                    .primary()
+                    .label(if writes { "Apply" } else { "Preview bytes" })
+                    .disabled(!dirty || self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
+            );
+        let state = div()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap_2()
-            .px_4()
+            .gap_1()
+            .children(self.render_status())
+            .child(mode);
+        let bar = div()
+            .flex_none()
             .py_3()
-            .bg(theme.group_box)
-            .when_some(status, |d, (text, color)| {
-                d.child(div().id("status").text_xs().text_color(color).child(text))
-            })
-            .child(
+            .flex()
+            .border_t_1()
+            .border_color(theme::line());
+        if wide {
+            bar.min_h(px(72.))
+                .px_6()
+                .items_center()
+                .gap_6()
+                .child(state.flex_1())
+                .child(div().flex_none().child(save))
+                .child(actions)
+        } else {
+            bar.px_5().flex_col().gap_3().child(state).child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        Switch::new("save-after")
-                            .checked(self.save_after_apply)
-                            .label("Also save to onboard memory")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.save_after_apply = *on;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(Button::new("discard").label("Discard").on_click(
-                                cx.listener(|this, _, window, cx| this.discard(window, cx)),
-                            ))
-                            .child(
-                                Button::new("apply")
-                                    .primary()
-                                    .label(if self.device.writes_allowed() {
-                                        "Apply"
-                                    } else {
-                                        "Preview bytes"
-                                    })
-                                    .disabled(!dirty || self.busy)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.apply(window, cx)),
-                                    ),
-                            ),
-                    ),
+                    .child(save)
+                    .child(actions),
             )
+        }
     }
 }
 
-fn section(title: &str, content: impl IntoElement) -> impl IntoElement {
-    GroupBox::new()
-        .fill()
-        .title(title.to_owned())
-        .child(content)
+fn led_rgb(led: &Led) -> u32 {
+    (u32::from(led.red) << 16) | (u32::from(led.green) << 8) | u32::from(led.blue)
 }
 
-fn labelled(label: &str, content: impl IntoElement, cx: &App) -> impl IntoElement {
+/// Background, border and text of the value in use, or of one that is picked
+/// but not applied.
+fn picked(pending: bool) -> (Hsla, Hsla, Hsla) {
+    if pending {
+        (theme::pending_bg(), theme::pending(), theme::pending_text())
+    } else {
+        (theme::accent_bg(), theme::accent(), theme::accent_text())
+    }
+}
+
+/// A row of choices of which one is picked. `pending` marks the pick as not
+/// applied yet.
+fn segmented<const N: usize>(
+    id: &'static str,
+    items: [(SharedString, bool); N],
+    pending: bool,
+    on_pick: impl Fn(&mut SettingsView, usize, &mut Window, &mut Context<SettingsView>) + 'static,
+    cx: &Context<SettingsView>,
+) -> Div {
+    let on_pick = Rc::new(on_pick);
+    let (bg, border, text) = picked(pending);
+    div()
+        .flex()
+        .gap_0p5()
+        .p_0p5()
+        .rounded_lg()
+        .bg(theme::raised())
+        .children(items.into_iter().enumerate().map(|(i, (label, on))| {
+            let on_pick = on_pick.clone();
+            Button::new((id, i))
+                .ghost()
+                .label(label)
+                .selected(on)
+                .toggled(on)
+                .h(px(CONTROL_HEIGHT))
+                .px_2()
+                .flex_grow(1.)
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .when(on, |b| b.bg(bg).border_color(border).text_color(text))
+                .on_click(cx.listener(move |this, _, window, cx| on_pick(this, i, window, cx)))
+        }))
+}
+
+fn heading(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_base()
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+fn hint(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_xs()
+        .text_color(theme::muted())
+        .child(text.into())
+}
+
+fn pending_dot() -> Div {
+    div()
+        .size(px(8.))
+        .flex_none()
+        .rounded_full()
+        .bg(theme::pending())
+}
+
+fn label(text: &'static str, changed: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_color(theme::muted())
+        .child(text)
+        .when(changed, |d| d.child(pending_dot()))
+}
+
+/// A setting's name and its control: side by side in a narrow window, at the
+/// two ends of the column otherwise.
+fn row(text: &'static str, changed: bool, narrow: bool, control: impl IntoElement) -> Div {
+    let label = label(text, changed);
     div()
         .flex()
         .items_center()
         .gap_3()
-        .child(
-            div()
-                .w(px(110.))
-                .flex_none()
-                .text_color(cx.theme().muted_foreground)
-                .child(label.to_owned()),
-        )
-        .child(content)
+        .map(|d| {
+            if narrow {
+                d.child(label.w(px(104.)).flex_none())
+            } else {
+                d.justify_between().child(label)
+            }
+        })
+        .child(control)
 }
 
-fn hint(text: &str, cx: &App) -> impl IntoElement {
+/// The number that ties a button on the picture to its row in the list.
+fn badge(i: usize) -> Div {
     div()
+        .size(px(20.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(rgb(0xb9c3ca))
+        .text_color(rgb(0x11161a))
         .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.to_owned())
+        .child((i + 1).to_string())
 }
 
-fn notice(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
-    div().p_4().text_color(color).child(text.into())
-}
-
-fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
+/// A message in place of the settings.
+fn message(title: &'static str, detail: Option<SharedString>, action: Option<AnyElement>) -> Div {
+    div()
+        .flex_1()
+        .p_6()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_4()
+        .child(heading(title))
+        .children(detail.map(|d| {
+            div()
+                .max_w(px(560.))
+                .text_center()
+                .text_color(theme::muted())
+                .child(d)
+        }))
+        .children(action)
 }
 
 #[cfg(test)]
@@ -799,10 +1515,19 @@ mod tests {
         cx: &mut TestAppContext,
         allow_writes: bool,
     ) -> (WindowHandle<Root>, Entity<SettingsView>) {
+        open_sized(cx, allow_writes, (1200., 820.))
+    }
+
+    fn open_sized(
+        cx: &mut TestAppContext,
+        allow_writes: bool,
+        (width, height): (f32, f32),
+    ) -> (WindowHandle<Root>, Entity<SettingsView>) {
         cx.update(gpui_kit::init);
+        cx.update(theme::apply);
         let device = DeviceHandle::spawn(Source::Fake(Link::Dongle), allow_writes);
         let mut content = None;
-        let window = cx.open_window(gpui_kit::size(px(760.), px(1400.)), |window, cx| {
+        let window = cx.open_window(gpui_kit::size(px(width), px(height)), |window, cx| {
             let view = cx.new(|cx| SettingsView::new(device, "Fake mouse".into(), window, cx));
             content = Some(view.clone());
             Root::new(view, window, cx)
@@ -811,7 +1536,11 @@ mod tests {
         (window, content.expect("window built its view"))
     }
 
-    fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    fn click(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        id: impl Into<gpui_kit::ElementId>,
+    ) {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click(id, cx);
@@ -834,7 +1563,7 @@ mod tests {
         read(cx, &view, |v| {
             assert!(v.error.is_none(), "{:?}", v.error);
             assert_eq!(v.snapshot.as_ref().expect("loaded").slot.get(), 1);
-            assert_eq!(v.draft.unwrap().function.dpi.get(), 800);
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 800);
         });
     }
 
@@ -843,7 +1572,7 @@ mod tests {
         let (window, view) = open(cx, false);
         click(cx, window, "dpi-up");
         read(cx, &view, |v| {
-            assert_eq!(v.draft.unwrap().function.dpi.get(), 850)
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 850)
         });
         click(cx, window, "apply");
         read(cx, &view, |v| {
@@ -910,7 +1639,7 @@ mod tests {
         cx.run_until_parked();
         read(cx, &view, |v| {
             assert_eq!(v.snapshot.as_ref().unwrap().slot.get(), 3);
-            assert_eq!(v.draft.unwrap().function.dpi.get(), 3200);
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 3200);
         });
     }
 
@@ -925,9 +1654,122 @@ mod tests {
         })
         .unwrap();
         read(cx, &view, |v| {
-            assert_eq!(v.draft.unwrap().function.led.brightness, 100);
+            assert_eq!(v.draft().unwrap().function.led.brightness, 100);
         });
         let slider = read(cx, &view, |v| v.brightness.clone());
         slider.read_with(cx, |s, _| assert_eq!(s.value().start(), 100.));
+    }
+
+    fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &'static str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_picture_then_a_media_key_remaps_that_button(cx: &mut TestAppContext) {
+        for size in [(1200., 820.), (760., 880.)] {
+            let (window, view) = open_sized(cx, false, size);
+            click(cx, window, ("picture", 3usize));
+            click(cx, window, ("kind", 3usize));
+            read(cx, &view, |v| {
+                assert_eq!(v.button, 3);
+                // Looking at the media keys is not a change yet.
+                assert!(!v.dirty());
+            });
+            click(cx, window, ("choice", 0usize));
+            read(cx, &view, |v| {
+                assert_eq!(
+                    v.draft().unwrap().button(3),
+                    ButtonChoice::Remap(KeyAction::Media(0xcd))
+                );
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_shortcut_is_recorded_onto_the_selected_button(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        click(cx, window, ("button", 4usize));
+        click(cx, window, ("kind", 4usize));
+        read(cx, &view, |v| assert!(v.recorder.is_some()));
+        press(cx, window, "f25");
+        read(cx, &view, |v| {
+            assert!(v.record_error.is_some());
+            assert!(v.recorder.is_some());
+        });
+        press(cx, window, "ctrl-shift-z");
+        read(cx, &view, |v| {
+            assert!(v.recorder.is_none());
+            assert_eq!(
+                v.draft().unwrap().button(4),
+                ButtonChoice::Remap(KeyAction::Keyboard {
+                    modifiers: 0b11,
+                    usage: 0x1d
+                })
+            );
+        });
+        // Recording is over, so keys do nothing to the button any more.
+        press(cx, window, "a");
+        read(cx, &view, |v| {
+            assert_eq!(
+                model::describe(v.draft().unwrap().button(4)),
+                "Ctrl+Shift+Z"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn changes_survive_a_look_at_another_profile_and_a_reload(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        click(cx, window, "dpi-up");
+        click(cx, window, ("profile", 1usize));
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 1600);
+            assert!(!v.dirty());
+            assert!(v.edits[0].is_some());
+        });
+        click(cx, window, ("profile", 0usize));
+        click(cx, window, "reload");
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 850);
+            assert!(v.dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn making_another_profile_active_keeps_its_changes(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        click(cx, window, ("profile", 1usize));
+        click(cx, window, "dpi-up");
+        click(cx, window, "activate");
+        read(cx, &view, |v| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 2);
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 1650);
+            assert!(v.dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_wide_and_the_narrow_window_show_the_same_controls(cx: &mut TestAppContext) {
+        for size in [(1510., 917.), (1120., 640.), (760., 1400.)] {
+            let (window, _) = open_sized(cx, false, size);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                for id in ["dpi-up", "motion-sync", "angle-snap", "save-after", "apply"] {
+                    window.find(id);
+                }
+                for i in 0..5usize {
+                    window.find(("button", i));
+                    window.find(("picture", i));
+                    window.find(("rate", i));
+                }
+            })
+            .unwrap();
+        }
     }
 }

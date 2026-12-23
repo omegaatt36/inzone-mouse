@@ -1,9 +1,11 @@
 mod device;
+mod keys;
 mod model;
+mod picture;
+mod theme;
 mod view;
 
 use clap::Parser;
-use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{prelude::*, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use inzone_core::ids::Link;
 
@@ -45,11 +47,12 @@ fn main() {
 
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
-        let bounds = Bounds::centered(None, size(px(760.), px(880.)), cx);
+        theme::apply(cx);
+        let bounds = Bounds::centered(None, size(px(1200.), px(820.)), cx);
         let opened = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.), px(520.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("INZONE Mouse-A".into()),
                     ..Default::default()
