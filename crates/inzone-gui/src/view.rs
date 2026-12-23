@@ -20,8 +20,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     canvas, div, prelude::*, px, rgb, size, AnyElement, Axis, ClipboardItem, Context, Div, Entity,
-    FocusHandle, Hsla, KeyDownEvent, Keystroke, Pixels, Rgba, Role, SharedString, Size,
-    Subscription, Task, TestSupportExt as _, Window,
+    FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, NavigationDirection, Pixels, Rgba,
+    Role, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
 };
 use inzone_core::ids::Link;
 use inzone_core::left_click;
@@ -33,7 +33,7 @@ use inzone_transport::AnyMouse;
 use crate::device::{self, DeviceHandle, Outcome};
 use crate::keys;
 use crate::model::{self, ActionKind, Snapshot, BUTTON_LABELS};
-use crate::picture::{self, Look, StageLayout};
+use crate::picture::{self, Look, MouseAngle, StageLayout};
 use crate::theme::{self, Roles};
 
 const DPI_PRESETS: [u32; 6] = [400, 800, 1600, 3200, 6400, 12_800];
@@ -116,6 +116,9 @@ pub struct SettingsView {
     /// while the user is still choosing.
     kind: ActionKind,
     hovered: Option<usize>,
+    mouse_angle: MouseAngle,
+    test_mode: bool,
+    pressed: [bool; 5],
     /// Listens for a keyboard shortcut while it is there.
     recorder: Option<Subscription>,
     record_error: Option<String>,
@@ -275,6 +278,9 @@ impl SettingsView {
             button: 4,
             kind: ActionKind::Default,
             hovered: None,
+            mouse_angle: MouseAngle::Top,
+            test_mode: false,
+            pressed: [false; 5],
             recorder: None,
             record_error: None,
             focus: cx.focus_handle(),
@@ -671,7 +677,39 @@ impl Render for SettingsView {
                         "Press Reload to try again.",
                     )
                 };
-                message(title, Some(detail.into()), None, &c).into_any_element()
+                if snap.wireless_connected == Some(false) {
+                    let look = self.disconnected_look(&snap, &c);
+                    const SCALE: f32 = 0.5;
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_4()
+                        .p_6()
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    picture::paint_mouse(bounds.origin, SCALE, &look, window)
+                                },
+                            )
+                            .w(px(picture::ART.0 * SCALE))
+                            .h(px(picture::ART.1 * SCALE)),
+                        )
+                        .child(heading("message-title", 2, title))
+                        .child(
+                            div()
+                                .max_w(px(560.))
+                                .text_center()
+                                .text_color(c.muted)
+                                .child(detail),
+                        )
+                        .into_any_element()
+                } else {
+                    message(title, Some(detail.into()), None, &c).into_any_element()
+                }
             }
         };
         root.child(self.render_header(&snap, wide, cx))
@@ -947,7 +985,7 @@ impl SettingsView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(self.render_stage(draft, viewport, side, cx))
+                    .child(self.render_stage(snap, draft, viewport, side, cx))
                     .child(self.render_action(snap, draft, false, cx)),
             )
             .child(
@@ -989,6 +1027,9 @@ impl SettingsView {
                 .border_color(colors.border)
                 .selected(self.button == i)
                 .toggled(self.button == i)
+                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                    this.set_hovered(i, *on, cx);
+                }))
                 .child(
                     div()
                         .w_full()
@@ -1012,13 +1053,13 @@ impl SettingsView {
         });
         // The numbers that match the picture to the list.
         const BADGES: [(f32, f32); 5] = [
-            (84., 120.),
-            (196., 120.),
-            (140., 95.),
-            (0., 316.),
-            (0., 252.),
+            (84., 122.),
+            (196., 122.),
+            (140., 118.),
+            (14., 272.),
+            (14., 202.),
         ];
-        let look = self.look(draft, &c);
+        let look = self.look(snap, draft, &c);
         let picture = div()
             .relative()
             .flex_none()
@@ -1040,7 +1081,7 @@ impl SettingsView {
                     .left(px(x * SCALE - 10.))
                     .top(px(y * SCALE - 10.))
             }))
-            .children(self.hit_areas((0., 0.), SCALE, cx));
+            .children(self.hit_areas((0., 0.), SCALE, picture::HIT_AREAS, cx));
         div()
             .id("body")
             .flex_1()
@@ -1078,8 +1119,9 @@ impl SettingsView {
     /// The colours of a button's entry.
     fn button_colors(&self, i: usize, draft: &ProfileSettings, c: &Roles) -> Entry {
         let selected = self.button == i;
+        let hovered = self.hovered == Some(i);
         if self.button_pending(i, draft) {
-            let border = if selected {
+            let border = if selected || hovered {
                 c.pending
             } else {
                 c.pending.opacity(0.5)
@@ -1097,12 +1139,40 @@ impl SettingsView {
                 text: c.accent_text,
                 label: c.muted_on_fill,
             }
+        } else if hovered {
+            Entry {
+                fill: c.raised_hover,
+                border: c.accent,
+                text: c.text,
+                label: c.muted,
+            }
         } else {
             Entry {
                 fill: c.panel,
                 border: c.line,
                 text: c.text,
                 label: c.muted,
+            }
+        }
+    }
+
+    fn set_hovered(&mut self, i: usize, on: bool, cx: &mut Context<Self>) {
+        if on {
+            if self.hovered != Some(i) {
+                self.hovered = Some(i);
+                cx.notify();
+            }
+        } else if self.hovered == Some(i) {
+            self.hovered = None;
+            cx.notify();
+        }
+    }
+
+    fn set_pressed(&mut self, button: MouseButton, down: bool, cx: &mut Context<Self>) {
+        if let Some(i) = mouse_button_index(button) {
+            if self.pressed[i] != down {
+                self.pressed[i] = down;
+                cx.notify();
             }
         }
     }
@@ -1126,23 +1196,48 @@ impl SettingsView {
         }
     }
 
-    fn look(&self, draft: &ProfileSettings, c: &Roles) -> Look {
+    fn look(&self, snap: &Snapshot, draft: &ProfileSettings, c: &Roles) -> Look {
         let led = draft.function.led;
         let color: Hsla = rgb(led_rgb(&led)).into();
         let mut pending = [false; 5];
         for (i, p) in pending.iter_mut().enumerate() {
             *p = self.button_pending(i, draft);
         }
-        let led_color = if led.brightness == 0 {
-            gpui_kit::transparent_black()
-        } else {
+        let led_on = led.brightness > 0;
+        let led_color = if led_on {
             color.opacity(0.20 + 0.80 * f32::from(led.brightness) / 100.)
+        } else {
+            gpui_kit::transparent_black()
         };
         Look {
             selected: self.button,
             hovered: self.hovered,
             pending,
+            pressed: self.pressed,
             led: led_color,
+            led_on,
+            led_brightness: led.brightness,
+            model: snap.info.model,
+            link: snap.link,
+            disconnected: snap.wireless_connected == Some(false),
+            charging: snap.power.is_some_and(|p| p.charging),
+            colors: *c,
+        }
+    }
+
+    fn disconnected_look(&self, snap: &Snapshot, c: &Roles) -> Look {
+        Look {
+            selected: usize::MAX,
+            hovered: None,
+            pending: [false; 5],
+            pressed: [false; 5],
+            led: gpui_kit::transparent_black(),
+            led_on: false,
+            led_brightness: 0,
+            model: snap.info.model,
+            link: snap.link,
+            disconnected: true,
+            charging: false,
             colors: *c,
         }
     }
@@ -1152,11 +1247,13 @@ impl SettingsView {
         &self,
         origin: (f32, f32),
         scale: f32,
+        areas: [(f32, f32, f32, f32); 5],
         cx: &Context<Self>,
     ) -> Vec<impl IntoElement> {
-        picture::HIT_AREAS
+        areas
             .into_iter()
             .enumerate()
+            .filter(|(_, (_, _, w, h))| *w > 0. && *h > 0.)
             .map(|(i, (x, y, w, h))| {
                 div()
                     .id(("picture", i))
@@ -1168,12 +1265,7 @@ impl SettingsView {
                     .cursor_pointer()
                     .occlude()
                     .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                        if *on {
-                            this.hovered = Some(i);
-                        } else if this.hovered == Some(i) {
-                            this.hovered = None;
-                        }
-                        cx.notify();
+                        this.set_hovered(i, *on, cx);
                     }))
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.select_button(i, window, cx)),
@@ -1183,29 +1275,97 @@ impl SettingsView {
             .collect()
     }
 
-    /// The picture with a label for each button around it.
+    /// The picture with a label for each button around it and view/test controls.
     fn render_stage(
         &self,
+        snap: &Snapshot,
         draft: &ProfileSettings,
         viewport: Size<Pixels>,
         side: f32,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Div {
-        let c = theme::roles(cx);
+        let c = *theme::roles(cx);
+        let angle = self.mouse_angle;
+        let angle_switch = segmented(
+            "view-angle-group",
+            "Mouse view angle",
+            "view-angle",
+            [
+                ("Top".into(), angle == MouseAngle::Top),
+                ("Side".into(), angle == MouseAngle::Side),
+            ],
+            false,
+            |this, i, _, cx| {
+                this.mouse_angle = if i == 0 {
+                    MouseAngle::Top
+                } else {
+                    MouseAngle::Side
+                };
+                cx.notify();
+            },
+            cx,
+        );
+        let test_btn = Button::new("test-mode-toggle")
+            .label(if self.test_mode {
+                "Stop testing"
+            } else {
+                "Test buttons"
+            })
+            .selected(self.test_mode)
+            .toggled(self.test_mode)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.test_mode = !this.test_mode;
+                this.pressed = [false; 5];
+                cx.notify();
+            }));
+        let pressed_names: Vec<&str> = self
+            .pressed
+            .iter()
+            .enumerate()
+            .filter(|(_, &p)| p)
+            .map(|(i, _)| BUTTON_LABELS[i])
+            .collect();
+        let test_hint = self.test_mode.then(|| {
+            let text = if pressed_names.is_empty() {
+                "Press any mouse button on the stage to test".to_owned()
+            } else {
+                format!("Pressed: {}", pressed_names.join(", "))
+            };
+            Tag::custom(c.accent_fill, c.accent_text, c.accent).child(text)
+        });
+        let toolbar = div()
+            .flex_none()
+            .px_6()
+            .py_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(div().w(px(140.)).child(angle_switch))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(test_hint)
+                    .child(test_btn),
+            );
+
         // The real size is only known once the frame is laid out; the first
         // frame uses a guess.
-        let guess = size(viewport.width - px(side), viewport.height - px(260.));
-        let layout = StageLayout::new(self.stage.unwrap_or(guess));
-        let look = self.look(draft, c);
+        let guess = size(viewport.width - px(side), viewport.height - px(304.));
+        let layout = StageLayout::new_for(self.stage.unwrap_or(guess), angle);
+        let look = self.look(snap, draft, &c);
         let view = cx.weak_entity();
         let known = self.stage;
         let base = self.settings();
         let labels = (0..BUTTONS.len()).map(|i| {
             let (x, y) = layout.callouts[i];
-            let colors = self.button_colors(i, draft, c);
+            let colors = self.button_colors(i, draft, &c);
             let was = base
                 .filter(|s| s.button(i) != draft.button(i))
                 .map(|s| format!("was {}", model::describe(s.button(i))));
+            let suffix = (angle == MouseAngle::Side && i == 1).then_some(" (far side)");
             Button::new(("button", i))
                 .absolute()
                 .left(px(x))
@@ -1218,6 +1378,9 @@ impl SettingsView {
                 .border_color(colors.border)
                 .selected(self.button == i)
                 .toggled(self.button == i)
+                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                    this.set_hovered(i, *on, cx);
+                }))
                 .child(
                     div()
                         .w_full()
@@ -1231,7 +1394,7 @@ impl SettingsView {
                                 .gap_2()
                                 .text_xs()
                                 .text_color(colors.label)
-                                .child(BUTTON_LABELS[i])
+                                .child(format!("{}{}", BUTTON_LABELS[i], suffix.unwrap_or("")))
                                 .children(was.map(|was| {
                                     div()
                                         .min_w_0()
@@ -1249,11 +1412,26 @@ impl SettingsView {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| this.select_button(i, window, cx)))
         });
-        div()
+        let stage_area = div()
+            .id("stage-pad")
             .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
+            .when(self.test_mode, |d| {
+                d.capture_any_mouse_down(cx.listener(
+                    |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                        this.set_pressed(event.button, true, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_any_mouse_up(cx.listener(
+                    |this, event: &gpui_kit::MouseUpEvent, _, cx| {
+                        this.set_pressed(event.button, false, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+            })
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -1274,8 +1452,15 @@ impl SettingsView {
                 .inset_0()
                 .size_full(),
             )
-            .children(self.hit_areas(layout.origin, layout.scale, cx))
-            .children(labels)
+            .children(self.hit_areas(layout.origin, layout.scale, layout.hit_areas(), cx))
+            .children(labels);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(stage_area)
     }
 
     /// What the selected button does, and the other things it could do.
@@ -2347,6 +2532,16 @@ impl SettingsView {
     }
 }
 
+fn mouse_button_index(button: MouseButton) -> Option<usize> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Right => Some(1),
+        MouseButton::Middle => Some(2),
+        MouseButton::Navigate(NavigationDirection::Back) => Some(3),
+        MouseButton::Navigate(NavigationDirection::Forward) => Some(4),
+    }
+}
+
 fn led_rgb(led: &Led) -> u32 {
     (u32::from(led.red) << 16) | (u32::from(led.green) << 8) | u32::from(led.blue)
 }
@@ -2911,12 +3106,58 @@ mod tests {
         cx.update_window(window.into(), |_, _, cx| {
             view.update(cx, |v, cx| {
                 v.edit(cx, |d| d.function.led.brightness = 0);
+                let snap = v.snapshot.as_ref().unwrap();
                 let draft = v.draft().unwrap();
-                let look = v.look(&draft, theme::roles(cx));
+                let look = v.look(snap, &draft, theme::roles(cx));
+                assert!(!look.led_on);
                 assert_eq!(look.led.a, 0.0);
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn side_view_switches_and_test_mode_tracks_pressed_buttons(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        click(cx, window, ("view-angle", 1usize));
+        read(cx, &view, |v| assert_eq!(v.mouse_angle, MouseAngle::Side));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find(("picture", 0usize));
+            window.find(("picture", 2usize));
+            window.find(("picture", 3usize));
+            window.find(("picture", 4usize));
+            // Right button is on the far side in side view.
+            assert!(window.try_find(("picture", 1usize)).is_none());
+        })
+        .unwrap();
+        // Bidirectional hover updates hovered state
+        cx.update_window(window.into(), |_, window, cx| {
+            window.hover(("button", 3usize), cx);
+        })
+        .unwrap();
+        read(cx, &view, |v| assert_eq!(v.hovered, Some(3)));
+        // Live button tester tracks physical mouse buttons
+        click(cx, window, "test-mode-toggle");
+        cx.update_window(window.into(), |_, _, cx| {
+            view.update(cx, |v, cx| {
+                v.set_pressed(
+                    MouseButton::Navigate(NavigationDirection::Forward),
+                    true,
+                    cx,
+                );
+                assert!(v.pressed[4]);
+                v.set_pressed(
+                    MouseButton::Navigate(NavigationDirection::Forward),
+                    false,
+                    cx,
+                );
+                assert!(!v.pressed[4]);
+            });
+        })
+        .unwrap();
+        click(cx, window, "test-mode-toggle");
+        read(cx, &view, |v| assert!(!v.test_mode));
     }
 
     #[gpui_kit::test]
