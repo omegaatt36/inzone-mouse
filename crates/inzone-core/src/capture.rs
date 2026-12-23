@@ -1,9 +1,11 @@
-//! Reading logs of the HID traffic between INZONE Hub for web and the mouse.
+//! Logs of the HID traffic between the mouse and a program.
 //!
-//! The logger in `tools/webhid-logger.js` writes one JSON object per line.
-//! These helpers parse that log and point out which bytes changed between two
-//! reports of the same kind, which is how a setting's position in a report is
-//! found: change one slider in the web app and see which offsets move.
+//! The logger in `tools/webhid-logger.js` writes one JSON object per line for
+//! INZONE Hub for web, and `inzone --log` writes the same for this project's
+//! own traffic. These helpers read and write that format and point out which
+//! bytes changed between two reports of the same kind, which is how a
+//! setting's position in a report is found: change one slider in the web app
+//! and see which offsets move.
 
 use std::fmt;
 
@@ -48,14 +50,14 @@ impl fmt::Display for Op {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawEntry {
     t: f64,
     op: Op,
     report_id: u8,
     data: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
 }
 
@@ -93,6 +95,18 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, CaptureError> {
         });
     }
     Ok(out)
+}
+
+/// One entry as a line of a capture, without the line break.
+pub fn to_line(entry: &Entry) -> String {
+    let raw = RawEntry {
+        t: entry.t,
+        op: entry.op,
+        report_id: entry.report_id,
+        data: encode_hex(&entry.data),
+        label: entry.label.clone(),
+    };
+    serde_json::to_string(&raw).expect("strings and numbers always serialize")
 }
 
 /// Decodes hex with optional spaces, e.g. "0a ff" or "0aff".
@@ -187,6 +201,23 @@ mod tests {
         assert_eq!(entries[0].op, Op::SendFeatureReport);
         assert_eq!(entries[0].label.as_deref(), Some("dpi 800"));
         assert_eq!(entries[1].data, vec![1, 2, 0xff]);
+    }
+
+    #[test]
+    fn a_line_has_the_logger_format_and_reads_back() {
+        let entry = Entry {
+            t: 12.5,
+            op: Op::InputReport,
+            report_id: 0,
+            data: vec![0xa0, 4],
+            label: None,
+        };
+        let line = to_line(&entry);
+        assert_eq!(
+            line,
+            r#"{"t":12.5,"op":"inputReport","reportId":0,"data":"a0 04"}"#
+        );
+        assert_eq!(parse(&line).unwrap(), vec![entry]);
     }
 
     #[test]

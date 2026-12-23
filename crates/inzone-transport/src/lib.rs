@@ -10,10 +10,13 @@
 //! onboard profiles and the set layouts have not been checked on a device.
 
 pub mod fake;
+pub mod recording;
 
+use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use inzone_core::capture;
 use inzone_core::frame::{Frame, FrameError, GetIndex, RejectedField, FRAME_LEN};
 use inzone_core::ids::Link;
 use inzone_core::read::{self, DecodeError};
@@ -37,14 +40,50 @@ const MAX_DISCARDED: usize = 64;
 /// they are boxed here.
 pub type PortError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Reports that came while waiting for an answer but were none. When the
+/// protocol is not what `docs/protocol.md` says, this is the only trace of what
+/// the mouse sends instead. Notifications are not counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ignored {
+    pub count: usize,
+    pub first: Vec<u8>,
+}
+
+impl Ignored {
+    fn add(&mut self, report: &[u8]) {
+        if self.count == 0 {
+            self.first = report.to_vec();
+        }
+        self.count += 1;
+    }
+}
+
+impl fmt::Display for Ignored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const SHOWN: usize = 16;
+        if self.count == 0 {
+            return Ok(());
+        }
+        let shown = &self.first[..self.first.len().min(SHOWN)];
+        write!(
+            f,
+            "; ignored {} report(s) that were no answer, the first {} bytes long: {}{}",
+            self.count,
+            self.first.len(),
+            capture::encode_hex(shown),
+            if self.first.len() > SHOWN { " ..." } else { "" }
+        )
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum TransportError {
     #[error("write request: {0}")]
     Write(#[source] PortError),
     #[error("read response: {0}")]
     Read(#[source] PortError),
-    #[error("no answer after {ATTEMPTS} attempts")]
-    Timeout,
+    #[error("no answer after {ATTEMPTS} attempts{0}")]
+    Timeout(Ignored),
     #[error("mouse refused the request ({0:?} field)")]
     Rejected(RejectedField),
     #[error("encode request: {0}")]
@@ -95,6 +134,17 @@ impl<P: Port> Mouse<P> {
     pub fn allow_writes(mut self) -> Self {
         self.writes_allowed = true;
         self
+    }
+
+    /// Swaps the port for one built from it, such as a recording one.
+    pub fn map_port<Q: Port>(self, f: impl FnOnce(P) -> Q) -> Mouse<Q> {
+        Mouse {
+            port: f(self.port),
+            path: self.path,
+            link: self.link,
+            send_gap: self.send_gap,
+            writes_allowed: self.writes_allowed,
+        }
     }
 
     pub fn path(&self) -> &str {
@@ -155,29 +205,31 @@ impl<P: Port> Mouse<P> {
         done: impl Fn(&[Frame]) -> bool,
     ) -> Result<Vec<Frame>, TransportError> {
         let encoded = request.encode()?;
+        let mut ignored = Ignored::default();
 
         for attempt in 1..=ATTEMPTS {
             thread::sleep(self.send_gap);
             self.discard_until_quiet_for(Duration::ZERO);
             self.port.write(&encoded).map_err(TransportError::Write)?;
-            let result = self.collect(request, &done);
-            if matches!(result, Err(TransportError::Timeout)) {
+            let Some(answer) = self.collect(request, &done, &mut ignored).transpose() else {
                 continue;
-            }
+            };
             if attempt > 1 {
                 self.discard_until_quiet_for(QUIET_AFTER_RESEND);
             }
-            return result;
+            return answer;
         }
-        Err(TransportError::Timeout)
+        Err(TransportError::Timeout(ignored))
     }
 
-    /// Reads answers to one copy of `request` until `done`.
+    /// Reads answers to one copy of `request` until `done`. `None` means that
+    /// they did not come in time.
     fn collect(
         &self,
         request: &Frame,
         done: impl Fn(&[Frame]) -> bool,
-    ) -> Result<Vec<Frame>, TransportError> {
+        ignored: &mut Ignored,
+    ) -> Result<Option<Vec<Frame>>, TransportError> {
         let mut got = Vec::new();
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -186,9 +238,13 @@ impl<P: Port> Mouse<P> {
             };
             // Skip anything that is not a valid frame, as the web app does.
             let Ok(frame) = Frame::decode(&raw) else {
+                ignored.add(&raw);
                 continue;
             };
             if !frame.answers(request) {
+                if !frame.is_notification() {
+                    ignored.add(&raw);
+                }
                 continue;
             }
             if let Some(field) = frame.rejection() {
@@ -196,10 +252,10 @@ impl<P: Port> Mouse<P> {
             }
             got.push(frame);
             if done(&got) {
-                return Ok(got);
+                return Ok(Some(got));
             }
         }
-        Err(TransportError::Timeout)
+        Ok(None)
     }
 
     /// Throws away reports until none has come for `quiet`. A read error is
@@ -409,7 +465,7 @@ mod tests {
         let mouse = faulty(vec![Some(Fault::Lost); 3]);
         assert!(matches!(
             mouse.get(GetIndex::Battery, 0),
-            Err(TransportError::Timeout)
+            Err(TransportError::Timeout(Ignored { count: 0, .. }))
         ));
         assert_eq!(mouse.port().sent().len(), 3);
         // The mouse is still usable afterwards.
@@ -421,6 +477,17 @@ mod tests {
         let mouse = faulty([Some(Fault::Garbage(vec![0xa0, 4, 0, 1]))]);
         assert_eq!(mouse.get(GetIndex::Battery, 0).unwrap(), vec![2]);
         assert_eq!(mouse.port().sent().len(), 2);
+    }
+
+    #[test]
+    fn a_timeout_shows_what_came_instead() {
+        // What an answer looks like when the interface numbers its reports.
+        let mut numbered = vec![0x01, 0xa0, 0x04, 0x00, 0x01, 0x02];
+        numbered.resize(FRAME_LEN, 0);
+        let mouse = faulty(vec![Some(Fault::Garbage(numbered)); 3]);
+        let err = mouse.get(GetIndex::Battery, 0).unwrap_err().to_string();
+        assert!(err.contains("ignored 3 report(s)"), "{err}");
+        assert!(err.contains("64 bytes long: 01 a0 04 00 01 02"), "{err}");
     }
 
     #[test]

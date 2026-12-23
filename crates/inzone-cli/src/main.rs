@@ -1,7 +1,7 @@
 mod args;
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -14,6 +14,7 @@ use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
 use inzone_core::write;
 use inzone_hid::{DeviceInfo, Hid};
 use inzone_transport::fake::FakeMouse;
+use inzone_transport::recording::RecordingPort;
 use inzone_transport::{Mouse, Port};
 
 /// Read and change the settings of a Sony INZONE Mouse-A without a browser.
@@ -28,8 +29,18 @@ struct Cli {
     /// docs/protocol.md says the mouse does.
     #[arg(long, global = true, value_name = "LINK")]
     fake: Option<FakeLink>,
+    /// Write every report sent to and received from the mouse to a new file,
+    /// for `inzone capture`. It will hold your profile names.
+    #[arg(long, global = true, value_name = "FILE")]
+    log: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+/// Which mouse to talk to and how, the same for every command.
+struct Connection<'a> {
+    fake: Option<FakeLink>,
+    log: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -176,13 +187,17 @@ impl OnOff {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let connection = Connection {
+        fake: cli.fake,
+        log: cli.log.as_deref(),
+    };
     match cli.command {
         Command::List { all } => list(all),
         Command::Descriptor { path } => descriptor(&path),
-        Command::Info { path } => with_mouse(cli.fake, path.as_deref(), |m| info(m)),
+        Command::Info { path } => with_mouse(connection, path.as_deref(), |m| info(m)),
         Command::Get { profile, path } => {
             let requested = profile.map(ProfileSlot::new).transpose()?;
-            with_mouse(cli.fake, path.as_deref(), |m| get(m, requested))
+            with_mouse(connection, path.as_deref(), |m| get(m, requested))
         }
         Command::Set {
             profile,
@@ -197,7 +212,7 @@ fn main() -> Result<()> {
                 write: allow_write,
                 no_left_click: allow_no_left_click,
             };
-            with_mouse_writable(cli.fake, path.as_deref(), allow_write, |m| {
+            with_mouse_writable(connection, path.as_deref(), allow_write, |m| {
                 set(m, requested, &what, save, permit)
             })
         }
@@ -212,7 +227,7 @@ fn main() -> Result<()> {
                 write: allow_write,
                 no_left_click: allow_no_left_click,
             };
-            with_mouse_writable(cli.fake, path.as_deref(), allow_write, |m| {
+            with_mouse_writable(connection, path.as_deref(), allow_write, |m| {
                 let slot = resolve_profile(m, requested)?;
                 let (modes, targets) = buttons(m, slot)?;
                 check_left_click(slot, &modes, &targets, permit)?;
@@ -226,29 +241,50 @@ fn main() -> Result<()> {
 /// Runs `f` against the fake when asked, otherwise against the real mouse,
 /// with writes locked.
 fn with_mouse(
-    fake: Option<FakeLink>,
+    connection: Connection,
     path: Option<&str>,
     f: impl FnOnce(&dyn Device) -> Result<()>,
 ) -> Result<()> {
-    with_mouse_writable(fake, path, false, f)
+    with_mouse_writable(connection, path, false, f)
 }
 
 fn with_mouse_writable(
-    fake: Option<FakeLink>,
+    connection: Connection,
     path: Option<&str>,
     allow_write: bool,
     f: impl FnOnce(&dyn Device) -> Result<()>,
 ) -> Result<()> {
-    fn unlock<P: Port>(m: Mouse<P>, allow: bool) -> Mouse<P> {
-        if allow {
-            m.allow_writes()
+    fn run<P: Port>(
+        mouse: Mouse<P>,
+        allow_write: bool,
+        log: Option<&Path>,
+        f: impl FnOnce(&dyn Device) -> Result<()>,
+    ) -> Result<()> {
+        let mouse = if allow_write {
+            mouse.allow_writes()
         } else {
-            m
-        }
+            mouse
+        };
+        let Some(log) = log else {
+            return f(&mouse);
+        };
+        // A recording of a real mouse is worth keeping, so never overwrite one.
+        let file = File::create_new(log).with_context(|| format!("create {}", log.display()))?;
+        f(&mouse.map_port(|port| RecordingPort::new(port, file)))
     }
-    match fake {
-        Some(link) => f(&unlock(FakeMouse::mouse(link.into()), allow_write)),
-        None => f(&unlock(Hid::new()?.open_mouse(path)?, allow_write)),
+    match connection.fake {
+        Some(link) => run(
+            FakeMouse::mouse(link.into()),
+            allow_write,
+            connection.log,
+            f,
+        ),
+        None => run(
+            Hid::new()?.open_mouse(path)?,
+            allow_write,
+            connection.log,
+            f,
+        ),
     }
 }
 

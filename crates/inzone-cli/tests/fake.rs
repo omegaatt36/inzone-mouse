@@ -101,3 +101,24 @@ fn the_undo_command_in_the_warning_works() {
     let (ok, out) = inzone(&undo.split(' ').collect::<Vec<_>>());
     assert!(ok, "{out}");
 }
+
+#[test]
+fn a_log_can_be_read_by_capture_and_is_never_overwritten() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("wire-log");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("get.jsonl");
+    let file = file.to_str().unwrap();
+
+    let get = ["--fake", "wired", "--log", file, "get", "--profile", "2"];
+    let (ok, out) = inzone(&get);
+    assert!(ok, "{out}");
+    let (ok, out) = inzone(&["capture", file]);
+    assert!(ok, "{out}");
+    assert!(out.contains("a0 05 20 00"), "{out}");
+    assert!(out.contains("a0 05 20 0a 01 00 00 1f 00"), "{out}");
+
+    let (ok, out) = inzone(&get);
+    assert!(!ok, "{out}");
+    assert!(out.contains(file), "{out}");
+}
