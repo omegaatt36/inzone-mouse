@@ -20,7 +20,8 @@ real mouse yet. Write commands print the frames they would send unless you add
 | crate | role |
 |---|---|
 | `inzone-core` | frame layout, value types, decoders. No IO, unit tested. |
-| `inzone-transport` | request/answer over a `Port`: hidapi for real devices, `FakeMouse` for tests and `--fake`. |
+| `inzone-transport` | request/answer over a `Port`, and `FakeMouse` for tests and `--fake`. No HID library. |
+| `inzone-hid` | finds and opens a real mouse through hidapi. |
 | `inzone-cli` | the `inzone` binary. |
 | `inzone-gui` | the `inzone-gui` desktop app (GPUI with GPUI Kit components). |
 

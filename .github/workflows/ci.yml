@@ -23,6 +23,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
+      - run: tools/check-boundaries.sh
       - name: Open the GUI window on a virtual display
         run: |
           cargo build -p inzone-gui

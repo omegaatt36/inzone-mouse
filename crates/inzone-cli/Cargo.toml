@@ -13,5 +13,6 @@ path = "src/main.rs"
 [dependencies]
 inzone-core.workspace = true
 inzone-transport.workspace = true
+inzone-hid.workspace = true
 clap.workspace = true
 anyhow.workspace = true

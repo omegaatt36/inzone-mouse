@@ -14,9 +14,9 @@ use inzone_core::ids::Link;
 use inzone_core::read;
 use inzone_core::settings::ProfileSlot;
 use inzone_core::write;
+use inzone_hid::{Hid, HidPort};
 use inzone_transport::fake::FakeMouse;
-use inzone_transport::hid::HidPort;
-use inzone_transport::{Hid, Mouse, Port};
+use inzone_transport::{Mouse, Port};
 
 use crate::model::{Power, ProfileSettings, ProfileSummary, Snapshot};
 
