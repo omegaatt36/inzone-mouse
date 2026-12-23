@@ -19,7 +19,10 @@ use std::time::{Duration, Instant};
 use inzone_core::capture;
 use inzone_core::frame::{Frame, FrameError, GetIndex, RejectedField, FRAME_LEN};
 use inzone_core::ids::Link;
-use inzone_core::read::{self, DecodeError};
+use inzone_core::profile::ProfileSettings;
+use inzone_core::read::{self, ButtonMode, DecodeError, KeyAction};
+use inzone_core::settings::ProfileSlot;
+use inzone_core::write::{self, EncodeError};
 use thiserror::Error;
 
 /// Gap before each request. Sony's web app waits 40 ms between packets to the
@@ -96,8 +99,10 @@ pub enum TransportError {
     WritesLocked,
     #[error("mouse answered a set with {0:02x?} instead of an ack")]
     NotAcked(Vec<u8>),
-    #[error("decode answer: {0}")]
+    #[error(transparent)]
     Decode(#[from] DecodeError),
+    #[error(transparent)]
+    Encode(#[from] EncodeError),
 }
 
 /// A channel that carries 64-byte frames to and from the mouse.
@@ -107,6 +112,19 @@ pub trait Port {
     /// Waits up to `timeout` for one input report. `None` means nothing came.
     fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PortError>;
 }
+
+impl<P: Port + ?Sized> Port for Box<P> {
+    fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError> {
+        (**self).write(frame)
+    }
+
+    fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PortError> {
+        (**self).read(timeout)
+    }
+}
+
+/// A mouse whose port is picked at run time, real or fake.
+pub type AnyMouse = Mouse<Box<dyn Port>>;
 
 pub struct Mouse<P> {
     port: P,
@@ -149,6 +167,13 @@ impl<P: Port> Mouse<P> {
             send_gap: self.send_gap,
             writes_allowed: self.writes_allowed,
         }
+    }
+
+    pub fn boxed(self) -> AnyMouse
+    where
+        P: 'static,
+    {
+        self.map_port(|port| Box::new(port) as Box<dyn Port>)
     }
 
     pub fn path(&self) -> &str {
@@ -280,6 +305,40 @@ impl<P: Port> Mouse<P> {
                 return;
             }
         }
+    }
+
+    pub fn buttons(
+        &self,
+        slot: ProfileSlot,
+    ) -> Result<([ButtonMode; 5], [KeyAction; 5]), TransportError> {
+        let p = slot.get();
+        Ok((
+            read::button_modes(&self.get(GetIndex::ButtonsType, p)?)?,
+            read::key_actions(&self.get(GetIndex::ButtonsRedefinedKey, p)?)?,
+        ))
+    }
+
+    pub fn settings(&self, slot: ProfileSlot) -> Result<ProfileSettings, TransportError> {
+        let function = self.get(GetIndex::ProfileFunction, slot.get())?;
+        let function = read::profile_function(&function)?;
+        let (modes, targets) = self.buttons(slot)?;
+        Ok(ProfileSettings {
+            function,
+            modes,
+            targets,
+        })
+    }
+
+    /// The requests that store a profile in onboard memory, built from what
+    /// the mouse reports now. Send them after the changes they should store.
+    pub fn save_frames(&self, slot: ProfileSlot) -> Result<Vec<Frame>, TransportError> {
+        let s = self.settings(slot)?;
+        Ok(write::save_profile(
+            slot,
+            &s.function,
+            &s.modes,
+            &s.targets,
+        )?)
     }
 
     /// Reads a profile name. The first answer (part 0) holds the length in
