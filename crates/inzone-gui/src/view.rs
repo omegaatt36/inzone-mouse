@@ -17,12 +17,14 @@ use gpui_kit::{
 };
 use inzone_core::ids::Link;
 use inzone_core::left_click;
+use inzone_core::profile::{ButtonChoice, ProfileSettings};
 use inzone_core::read::{KeyAction, Led, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, DPI_STEP, MAX_DPI, MIN_DPI};
+use inzone_transport::AnyMouse;
 
 use crate::device::{self, DeviceHandle, Outcome};
 use crate::keys;
-use crate::model::{self, ActionKind, ButtonChoice, ProfileSettings, Snapshot, BUTTON_LABELS};
+use crate::model::{self, ActionKind, Snapshot, BUTTON_LABELS};
 use crate::picture::{self, Look, StageLayout};
 use crate::theme::{self, Roles};
 
@@ -410,7 +412,7 @@ impl SettingsView {
         applied: Option<ProfileSettings>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&dyn device::Device, bool) -> anyhow::Result<Outcome> + Send + 'static,
+        f: impl FnOnce(&AnyMouse, bool) -> anyhow::Result<Outcome> + Send + 'static,
     ) {
         let device = self.device.clone();
         let allowed = device.writes_allowed();
@@ -1369,7 +1371,7 @@ impl SettingsView {
             }
             None => {}
         }
-        let changes = self.settings()?.changes_to(&self.draft()?);
+        let changes = model::changes(&self.settings()?, &self.draft()?);
         let summary = match changes.as_slice() {
             [] => return None,
             [one] => div()

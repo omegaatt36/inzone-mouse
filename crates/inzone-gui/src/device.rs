@@ -14,11 +14,11 @@ use inzone_core::ids::Link;
 use inzone_core::read;
 use inzone_core::settings::ProfileSlot;
 use inzone_core::write;
-use inzone_hid::{Hid, HidPort};
+use inzone_hid::{Hid, OpenError};
 use inzone_transport::fake::FakeMouse;
-use inzone_transport::{Mouse, Port};
+use inzone_transport::AnyMouse;
 
-use crate::model::{Power, ProfileSettings, ProfileSummary, Snapshot};
+use crate::model::{Power, ProfileSummary, Snapshot};
 
 /// Where the worker gets its mouse from.
 #[derive(Debug, Clone)]
@@ -27,34 +27,8 @@ pub enum Source {
     Hid { path: Option<String> },
 }
 
-/// The calls the window needs, so it can take either kind of mouse.
-pub trait Device {
-    fn path(&self) -> &str;
-    fn link(&self) -> Option<Link>;
-    fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>>;
-    fn profile_name(&self, profile: u8) -> Result<String>;
-    fn set(&self, frames: &[Frame]) -> Result<()>;
-}
-
-impl<P: Port> Device for Mouse<P> {
-    fn path(&self) -> &str {
-        Mouse::path(self)
-    }
-    fn link(&self) -> Option<Link> {
-        Mouse::link(self)
-    }
-    fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>> {
-        Ok(Mouse::get(self, index, profile)?)
-    }
-    fn profile_name(&self, profile: u8) -> Result<String> {
-        Ok(Mouse::profile_name(self, profile)?)
-    }
-    fn set(&self, frames: &[Frame]) -> Result<()> {
-        Ok(Mouse::set(self, frames)?)
-    }
-}
-
-type Job = Box<dyn FnOnce(&dyn Device) + Send>;
+/// Gets the mouse, or why there is none.
+type Job = Box<dyn FnOnce(Result<&AnyMouse>) + Send>;
 
 /// A handle to the worker. Cheap to clone; the worker stops when the last
 /// handle is dropped.
@@ -87,13 +61,13 @@ impl DeviceHandle {
     /// background task, never from the UI thread.
     pub fn call<R: Send + 'static>(
         &self,
-        f: impl FnOnce(&dyn Device) -> Result<R> + Send + 'static,
+        f: impl FnOnce(&AnyMouse) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         let (reply, answer) = mpsc::sync_channel(1);
         self.jobs
-            .send(Box::new(move |device| {
+            .send(Box::new(move |mouse| {
                 // The caller may have gone away; nothing to do then.
-                let _ = reply.send(f(device));
+                let _ = reply.send(mouse.and_then(f));
             }))
             .map_err(|_| anyhow!("device thread has stopped"))?;
         answer
@@ -103,67 +77,39 @@ impl DeviceHandle {
 }
 
 fn run_worker(source: Source, allow_writes: bool, inbox: mpsc::Receiver<Job>) {
-    fn unlock<P: Port>(m: Mouse<P>, allow: bool) -> Mouse<P> {
-        if allow {
-            m.allow_writes()
-        } else {
-            m
-        }
-    }
-
-    match source {
-        Source::Fake(link) => {
-            let mouse = unlock(FakeMouse::mouse(link), allow_writes);
-            for job in inbox {
-                job(&mouse);
-            }
-        }
-        Source::Hid { path } => {
-            // Opened on first use and retried after a failure, so "Try again"
-            // picks up a mouse plugged in after start-up.
-            let mut mouse: Option<Mouse<HidPort>> = None;
-            for job in inbox {
-                if mouse.is_none() {
-                    match Hid::new().and_then(|hid| hid.open_mouse(path.as_deref())) {
-                        Ok(m) => mouse = Some(unlock(m, allow_writes)),
-                        Err(err) => {
-                            job(&Unavailable(&err.to_string()));
-                            continue;
-                        }
-                    }
-                }
-                if let Some(m) = &mouse {
-                    job(m);
+    // Opened on first use and retried after a failure, so "Try again" picks up
+    // a mouse plugged in after start-up.
+    let mut mouse: Option<AnyMouse> = None;
+    for job in inbox {
+        if mouse.is_none() {
+            match source.open() {
+                Ok(m) if allow_writes => mouse = Some(m.allow_writes()),
+                Ok(m) => mouse = Some(m),
+                Err(err) => {
+                    // Only the message: its source is already part of it.
+                    job(Err(anyhow!("{err}")));
+                    continue;
                 }
             }
+        }
+        if let Some(m) = &mouse {
+            job(Ok(m));
         }
     }
 }
 
-/// Stands in for a mouse that could not be opened, so every call reports why.
-struct Unavailable<'a>(&'a str);
-
-impl Device for Unavailable<'_> {
-    fn path(&self) -> &str {
-        ""
-    }
-    fn link(&self) -> Option<Link> {
-        None
-    }
-    fn get(&self, _: GetIndex, _: u8) -> Result<Vec<u8>> {
-        Err(anyhow!("{}", self.0))
-    }
-    fn profile_name(&self, _: u8) -> Result<String> {
-        Err(anyhow!("{}", self.0))
-    }
-    fn set(&self, _: &[Frame]) -> Result<()> {
-        Err(anyhow!("{}", self.0))
+impl Source {
+    fn open(&self) -> Result<AnyMouse, OpenError> {
+        Ok(match self {
+            Source::Fake(link) => FakeMouse::mouse(*link).boxed(),
+            Source::Hid { path } => Hid::new()?.open_mouse(path.as_deref())?.boxed(),
+        })
     }
 }
 
 /// Reads everything the window shows. `slot` picks the profile whose
 /// settings are read; `None` means the active one.
-pub fn read_snapshot(device: &dyn Device, slot: Option<ProfileSlot>) -> Result<Snapshot> {
+pub fn read_snapshot(device: &AnyMouse, slot: Option<ProfileSlot>) -> Result<Snapshot> {
     let info = read::device_info(&device.get(GetIndex::DeviceInformation, 0)?)
         .context("read device information")?;
     let slot = match slot {
@@ -204,17 +150,8 @@ pub fn read_snapshot(device: &dyn Device, slot: Option<ProfileSlot>) -> Result<S
             enabled: enabled[usize::from(s.get() - 1)],
         });
     }
-    snapshot.settings = Some(read_settings(device, slot)?);
+    snapshot.settings = Some(device.settings(slot)?);
     Ok(snapshot)
-}
-
-fn read_settings(device: &dyn Device, slot: ProfileSlot) -> Result<ProfileSettings> {
-    let p = slot.get();
-    Ok(ProfileSettings {
-        function: read::profile_function(&device.get(GetIndex::ProfileFunction, p)?)?,
-        modes: read::button_modes(&device.get(GetIndex::ButtonsType, p)?)?,
-        targets: read::key_actions(&device.get(GetIndex::ButtonsRedefinedKey, p)?)?,
-    })
 }
 
 /// What Apply did.
@@ -233,7 +170,7 @@ pub enum Outcome {
 /// what the mouse reports afterwards, the same way `inzone set --save` does.
 /// With writes locked nothing is sent and the frames come back for display.
 pub fn apply(
-    device: &dyn Device,
+    device: &AnyMouse,
     writes_allowed: bool,
     slot: ProfileSlot,
     frames: &[Frame],
@@ -241,15 +178,14 @@ pub fn apply(
 ) -> Result<Outcome> {
     if !writes_allowed {
         return Ok(Outcome::Preview {
-            frames: frames.iter().map(hex).collect::<Result<_>>()?,
+            frames: frames.iter().map(Frame::to_hex).collect::<Result<_, _>>()?,
             then_save: save,
         });
     }
     device.set(frames)?;
     let mut sent = frames.len();
     if save {
-        let s = read_settings(device, slot)?;
-        let save_frames = write::save_profile(slot, &s.function, &s.modes, &s.targets)?;
+        let save_frames = device.save_frames(slot)?;
         device.set(&save_frames)?;
         sent += save_frames.len();
     }
@@ -261,7 +197,7 @@ pub fn apply(
 
 /// Switches the active profile, or describes the frame when writes are
 /// locked.
-pub fn activate(device: &dyn Device, writes_allowed: bool, slot: ProfileSlot) -> Result<Outcome> {
+pub fn activate(device: &AnyMouse, writes_allowed: bool, slot: ProfileSlot) -> Result<Outcome> {
     apply(
         device,
         writes_allowed,
@@ -269,13 +205,6 @@ pub fn activate(device: &dyn Device, writes_allowed: bool, slot: ProfileSlot) ->
         &[write::active_profile(slot)],
         false,
     )
-}
-
-fn hex(frame: &Frame) -> Result<String> {
-    let bytes = frame.encode()?;
-    Ok(inzone_core::capture::encode_hex(
-        &bytes[..4 + frame.data.len()],
-    ))
 }
 
 #[cfg(test)]

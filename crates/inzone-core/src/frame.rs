@@ -6,6 +6,8 @@
 
 use thiserror::Error;
 
+use crate::capture::encode_hex;
+
 pub const FRAME_LEN: usize = 64;
 pub const MAX_DATA_LEN: usize = 60;
 
@@ -201,6 +203,12 @@ impl Frame {
         out[3] = self.data.len() as u8;
         out[4..4 + self.data.len()].copy_from_slice(&self.data);
         Ok(out)
+    }
+
+    /// The frame as hex, without the zero padding.
+    pub fn to_hex(&self) -> Result<String, FrameError> {
+        let bytes = self.encode()?;
+        Ok(encode_hex(&bytes[..4 + self.data.len()]))
     }
 
     /// Parses an input report. Trailing padding past `data_len` is dropped.

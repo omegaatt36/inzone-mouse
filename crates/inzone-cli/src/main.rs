@@ -15,7 +15,7 @@ use inzone_core::write;
 use inzone_hid::{DeviceInfo, Hid};
 use inzone_transport::fake::FakeMouse;
 use inzone_transport::recording::RecordingPort;
-use inzone_transport::{Mouse, Port};
+use inzone_transport::AnyMouse;
 
 /// Read and change the settings of a Sony INZONE Mouse-A without a browser.
 ///
@@ -194,10 +194,10 @@ fn main() -> Result<()> {
     match cli.command {
         Command::List { all } => list(all),
         Command::Descriptor { path } => descriptor(&path),
-        Command::Info { path } => with_mouse(connection, path.as_deref(), |m| info(m)),
+        Command::Info { path } => info(&connection.open(path.as_deref(), false)?),
         Command::Get { profile, path } => {
             let requested = profile.map(ProfileSlot::new).transpose()?;
-            with_mouse(connection, path.as_deref(), |m| get(m, requested))
+            get(&connection.open(path.as_deref(), false)?, requested)
         }
         Command::Set {
             profile,
@@ -212,9 +212,8 @@ fn main() -> Result<()> {
                 write: allow_write,
                 no_left_click: allow_no_left_click,
             };
-            with_mouse_writable(connection, path.as_deref(), allow_write, |m| {
-                set(m, requested, &what, save, permit)
-            })
+            let mouse = connection.open(path.as_deref(), allow_write)?;
+            set(&mouse, requested, &what, save, permit)
         }
         Command::Save {
             profile,
@@ -227,95 +226,41 @@ fn main() -> Result<()> {
                 write: allow_write,
                 no_left_click: allow_no_left_click,
             };
-            with_mouse_writable(connection, path.as_deref(), allow_write, |m| {
-                let slot = resolve_profile(m, requested)?;
-                let (modes, targets) = buttons(m, slot)?;
-                check_left_click(slot, &modes, &targets, permit)?;
-                send(m, &save_frames(m, slot)?, allow_write)
-            })
+            let mouse = connection.open(path.as_deref(), allow_write)?;
+            let slot = resolve_profile(&mouse, requested)?;
+            let (modes, targets) = mouse.buttons(slot)?;
+            check_left_click(slot, &modes, &targets, permit)?;
+            send(&mouse, &mouse.save_frames(slot)?, allow_write)
         }
         Command::Capture { file, diff } => summarize_capture(&file, diff),
     }
 }
 
-/// Runs `f` against the fake when asked, otherwise against the real mouse,
-/// with writes locked.
-fn with_mouse(
-    connection: Connection,
-    path: Option<&str>,
-    f: impl FnOnce(&dyn Device) -> Result<()>,
-) -> Result<()> {
-    with_mouse_writable(connection, path, false, f)
-}
-
-fn with_mouse_writable(
-    connection: Connection,
-    path: Option<&str>,
-    allow_write: bool,
-    f: impl FnOnce(&dyn Device) -> Result<()>,
-) -> Result<()> {
-    fn run<P: Port>(
-        mouse: Mouse<P>,
-        allow_write: bool,
-        log: Option<&Path>,
-        f: impl FnOnce(&dyn Device) -> Result<()>,
-    ) -> Result<()> {
-        let mouse = if allow_write {
-            mouse.allow_writes()
-        } else {
-            mouse
+impl Connection<'_> {
+    /// Opens the fake when asked for, otherwise the real mouse, with writes
+    /// locked unless `allow_write`.
+    fn open(&self, path: Option<&str>, allow_write: bool) -> Result<AnyMouse> {
+        let mut mouse = match self.fake {
+            Some(link) => FakeMouse::mouse(link.into()).boxed(),
+            None => Hid::new()?.open_mouse(path)?.boxed(),
         };
-        let Some(log) = log else {
-            return f(&mouse);
-        };
-        // A recording of a real mouse is worth keeping, so never overwrite one.
-        let file = File::create_new(log).with_context(|| format!("create {}", log.display()))?;
-        f(&mouse.map_port(|port| RecordingPort::new(port, file)))
-    }
-    match connection.fake {
-        Some(link) => run(
-            FakeMouse::mouse(link.into()),
-            allow_write,
-            connection.log,
-            f,
-        ),
-        None => run(
-            Hid::new()?.open_mouse(path)?,
-            allow_write,
-            connection.log,
-            f,
-        ),
+        if allow_write {
+            mouse = mouse.allow_writes();
+        }
+        if let Some(log) = self.log {
+            // A recording of a real mouse is worth keeping, so never overwrite
+            // one.
+            let file =
+                File::create_new(log).with_context(|| format!("create {}", log.display()))?;
+            mouse = mouse
+                .map_port(|port| RecordingPort::new(port, file))
+                .boxed();
+        }
+        Ok(mouse)
     }
 }
 
-/// The calls the commands need, so they can take either kind of mouse.
-trait Device {
-    fn path(&self) -> &str;
-    fn link(&self) -> Option<Link>;
-    fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>>;
-    fn profile_name(&self, profile: u8) -> Result<String>;
-    fn set(&self, frames: &[Frame]) -> Result<()>;
-}
-
-impl<P: Port> Device for Mouse<P> {
-    fn path(&self) -> &str {
-        Mouse::path(self)
-    }
-    fn link(&self) -> Option<Link> {
-        Mouse::link(self)
-    }
-    fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>> {
-        Ok(Mouse::get(self, index, profile)?)
-    }
-    fn profile_name(&self, profile: u8) -> Result<String> {
-        Ok(Mouse::profile_name(self, profile)?)
-    }
-    fn set(&self, frames: &[Frame]) -> Result<()> {
-        Ok(Mouse::set(self, frames)?)
-    }
-}
-
-fn resolve_profile(mouse: &dyn Device, requested: Option<ProfileSlot>) -> Result<ProfileSlot> {
+fn resolve_profile(mouse: &AnyMouse, requested: Option<ProfileSlot>) -> Result<ProfileSlot> {
     match requested {
         Some(slot) => Ok(slot),
         None => {
@@ -326,12 +271,11 @@ fn resolve_profile(mouse: &dyn Device, requested: Option<ProfileSlot>) -> Result
 }
 
 /// Sends `frames`, or prints them when writes are not allowed.
-fn send(mouse: &dyn Device, frames: &[Frame], allow_write: bool) -> Result<()> {
+fn send(mouse: &AnyMouse, frames: &[Frame], allow_write: bool) -> Result<()> {
     if !allow_write {
         println!("not sent (add --allow-write to send); frames without zero padding:");
         for f in frames {
-            let bytes = f.encode()?;
-            println!("  {}", capture::encode_hex(&bytes[..4 + f.data.len()]));
+            println!("  {}", f.to_hex()?);
         }
         return Ok(());
     }
@@ -345,14 +289,6 @@ fn send(mouse: &dyn Device, frames: &[Frame], allow_write: bool) -> Result<()> {
 struct Permit {
     write: bool,
     no_left_click: bool,
-}
-
-fn buttons(mouse: &dyn Device, slot: ProfileSlot) -> Result<([ButtonMode; 5], [KeyAction; 5])> {
-    let p = slot.get();
-    Ok((
-        read::button_modes(&mouse.get(GetIndex::ButtonsType, p)?)?,
-        read::key_actions(&mouse.get(GetIndex::ButtonsRedefinedKey, p)?)?,
-    ))
 }
 
 /// Warns when the profile would end up with these buttons and none of them is
@@ -378,16 +314,8 @@ fn check_left_click(
     Ok(())
 }
 
-/// The save frames for a profile, built from what the mouse reports now.
-fn save_frames(mouse: &dyn Device, slot: ProfileSlot) -> Result<Vec<Frame>> {
-    let p = slot.get();
-    let pf = read::profile_function(&mouse.get(GetIndex::ProfileFunction, p)?)?;
-    let (modes, targets) = buttons(mouse, slot)?;
-    Ok(write::save_profile(slot, &pf, &modes, &targets)?)
-}
-
 fn set(
-    mouse: &dyn Device,
+    mouse: &AnyMouse,
     requested: Option<ProfileSlot>,
     what: &SetWhat,
     save: bool,
@@ -396,7 +324,7 @@ fn set(
     let allow_write = permit.write;
     if let SetWhat::ActiveProfile { profile } = what {
         let slot = ProfileSlot::new(*profile)?;
-        let (modes, targets) = buttons(mouse, slot)?;
+        let (modes, targets) = mouse.buttons(slot)?;
         check_left_click(slot, &modes, &targets, permit)?;
         let frame = write::active_profile(slot);
         return send(mouse, &[frame], allow_write);
@@ -447,7 +375,7 @@ fn set(
             // does not depend on the mouse reporting its buttons properly.
             let (modes, targets) = with_change(([ButtonMode::Off; 5], [KeyAction::None; 5]));
             if !left_click::has_left_click(&modes, &targets) {
-                let (modes, targets) = with_change(buttons(mouse, slot)?);
+                let (modes, targets) = with_change(mouse.buttons(slot)?);
                 check_left_click(slot, &modes, &targets, permit)?;
             }
             frame
@@ -456,14 +384,14 @@ fn set(
     };
     if save && !matches!(what, SetWhat::Button { .. }) {
         // Saving also writes the buttons as they are now.
-        let (modes, targets) = buttons(mouse, slot)?;
+        let (modes, targets) = mouse.buttons(slot)?;
         check_left_click(slot, &modes, &targets, permit)?;
     }
     send(mouse, &[frame], allow_write)?;
 
     if save {
         if allow_write {
-            send(mouse, &save_frames(mouse, slot)?, true)?;
+            send(mouse, &mouse.save_frames(slot)?, true)?;
         } else {
             println!(
                 "then save profile {} (built from what the mouse reports after the change)",
@@ -512,7 +440,7 @@ fn descriptor(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn info(mouse: &dyn Device) -> Result<()> {
+fn info(mouse: &AnyMouse) -> Result<()> {
     println!("interface      {}", mouse.path());
 
     let dev = read::device_info(&mouse.get(GetIndex::DeviceInformation, 0)?)?;
@@ -562,16 +490,12 @@ fn info(mouse: &dyn Device) -> Result<()> {
     Ok(())
 }
 
-fn get(mouse: &dyn Device, requested: Option<ProfileSlot>) -> Result<()> {
-    let slot = match requested {
-        Some(slot) => slot,
-        None => {
-            let dev = read::device_info(&mouse.get(GetIndex::DeviceInformation, 0)?)?;
-            ProfileSlot::new(u32::from(dev.current_profile))?
-        }
-    };
+fn get(mouse: &AnyMouse, requested: Option<ProfileSlot>) -> Result<()> {
+    let slot = resolve_profile(mouse, requested)?;
     let p = slot.get();
 
+    // The buttons are read after this is printed, so that it still shows if
+    // they cannot be decoded.
     let pf = read::profile_function(&mouse.get(GetIndex::ProfileFunction, p)?)?;
     println!("profile        {p}");
     println!("dpi            {}", pf.dpi);
@@ -584,9 +508,8 @@ fn get(mouse: &dyn Device, requested: Option<ProfileSlot>) -> Result<()> {
         pf.led.red, pf.led.green, pf.led.blue, pf.led.brightness
     );
 
-    let modes = read::button_modes(&mouse.get(GetIndex::ButtonsType, p)?)?;
-    let keys = read::key_actions(&mouse.get(GetIndex::ButtonsRedefinedKey, p)?)?;
-    for ((name, mode), key) in BUTTONS.iter().zip(modes).zip(keys) {
+    let (modes, targets) = mouse.buttons(slot)?;
+    for ((name, mode), key) in BUTTONS.iter().zip(modes).zip(targets) {
         let what = match mode {
             ButtonMode::Default => "default".to_owned(),
             ButtonMode::Off => "off".to_owned(),
@@ -673,13 +596,13 @@ mod tests {
     use super::*;
 
     /// A mouse whose second profile has its left button switched off.
-    fn no_click_in_profile_2() -> Mouse<FakeMouse> {
+    fn no_click_in_profile_2() -> AnyMouse {
         let mut state = FakeState::new(Link::Wired);
         state.profiles[1].button_modes[0] = 0x00;
-        FakeMouse::mouse_with(state).allow_writes()
+        FakeMouse::mouse_with(state).allow_writes().boxed()
     }
 
-    fn run(mouse: &dyn Device, what: SetWhat, save: bool, no_left_click: bool) -> Result<()> {
+    fn run(mouse: &AnyMouse, what: SetWhat, save: bool, no_left_click: bool) -> Result<()> {
         let permit = Permit {
             write: true,
             no_left_click,
