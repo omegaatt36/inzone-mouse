@@ -93,6 +93,8 @@ inzone set button side2 media:play-pause
 inzone set --allow-write --save dpi 1600   # send, then store in onboard memory
 inzone save --profile 2 --allow-write
 inzone set active-profile 3 --allow-write
+inzone set --profile 2 profile-name "FPS"
+inzone set --profile 2 profile-enable off
 ```
 
 A single `set` most likely changes only the live setting; `--save` (or
@@ -134,32 +136,50 @@ inzone-gui                       # the real mouse
 inzone-gui --allow-write         # let Apply send to the mouse
 ```
 
-It shows a picture of the mouse. Click a button on it, or its label, and choose
-what the button does under the picture: the default, nothing, another mouse
-button, a media key, or a keyboard shortcut you record by pressing it. DPI,
-polling rate, lift-off, motion sync, angle snap and the status LED are beside
-the picture; a narrow window stacks everything and scrolls.
+It shows a shaded top-down or left-side illustration of the mouse with its
+front-slit status LED, scroll wheel and side buttons. Click a button on it, or
+its label, and choose what the button does under the picture: the default,
+nothing, another mouse button, a media key, or a keyboard shortcut. Switch
+between Top and Side views or enable **Test buttons** to watch live clicks
+depress the matching button on the illustration. Profile name and enabled
+state, DPI (direct numeric entry, logarithmic slider and presets), polling
+rate, lift-off, motion sync, angle snap and the status LED (presets and full
+24-bit RGB picker) sit beside the picture; a narrow window stacks everything
+and scrolls.
 
 Edits stay in the window until you press Apply and are marked in amber until
-then. Each profile keeps its own, so you can look at another profile or press
-Reload without losing them. Writes follow the same rule as the CLI: without
-`--allow-write`, the button only shows the frames it would send. With "Also save
-to onboard memory" on, Apply then writes the profile the way `inzone set --save`
-does.
+then, with per-field revert buttons, an expandable change list, and per-profile
+Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`, or `Cmd+Z` / `Cmd+Shift+Z` on macOS).
+Each profile keeps its own unsaved changes, so you can look at another profile
+or press Reload (`Ctrl/Cmd+R`) without losing them. Live `0x99` notifications
+from the mouse (battery level, charging, active profile and wireless link)
+update the header in place without discarding pending edits. Closing the window
+with unsaved changes asks for confirmation first.
 
-When no button would left-click any more, the window says so, and Apply or Make
-active asks once more before sending. The question works from the keyboard:
-Enter or Esc goes back, Tab then Enter sends.
+Writes follow the same rule as the CLI: without `--allow-write`, Apply
+(`Ctrl/Cmd+Enter`) previews the frames it would send and lets you copy them.
+With "Also save to onboard memory" on, Apply then writes the profile the way
+`inzone set --save` does.
+
+When no button would left-click any more, the window says so (with a Copy
+command button for the CLI undo command), and Apply or Make active asks once
+more before sending. The question works from the keyboard: Enter or Esc goes
+back, Tab then Enter sends.
 
 The colours are [Flexoki](https://stephango.com/flexoki) by Steph Ango, light or
-dark with the system's setting. `--theme light` or `--theme dark` picks one.
+dark with the system's setting. `--theme light` or `--theme dark` picks one at
+startup, and the header theme button cycles System, Light and Dark at runtime.
 
-Recording a shortcut assumes a US keyboard layout and always stores the left
-Ctrl, Shift, Alt or Cmd. Combinations that the system keeps for itself never
-reach the window; set those with `inzone set button side1 key:...`.
+Recording a shortcut assumes a US keyboard layout and stores the left Ctrl,
+Shift, Alt or Cmd; pressing Esc cancels recording and a dedicated **Bind Esc**
+button binds Escape explicitly. For combinations the OS intercepts (such as
+Alt+Tab), right-side modifiers, or numpad keys, open **Pick manually** right
+beside the recorder.
 
-The picture is a plain outline. Which side button is in front and where the LED
-sits have not been compared with a real mouse.
+The mouse illustration is an original clean-room vector silhouette modeled on
+the Mouse-A proportions (front-slit LED ahead of the scroll wheel, side buttons
+on the left flank, and Fnatic Orange colorway when reported by the device),
+with no Sony artwork or logos.
 
 The protocol has one DPI value per profile, not a list of DPI stages, so the
 window shows one DPI for the selected profile.

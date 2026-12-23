@@ -20,8 +20,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     canvas, div, prelude::*, px, rgb, size, AnyElement, Axis, ClipboardItem, Context, Div, Entity,
-    FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, NavigationDirection, Pixels, Rgba,
-    Role, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
+    FocusHandle, Focusable as _, Hsla, KeyDownEvent, Keystroke, MouseButton, NavigationDirection,
+    Pixels, Rgba, Role, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
 };
 use inzone_core::ids::Link;
 use inzone_core::left_click;
@@ -75,6 +75,7 @@ impl SelectItem for KeyOption {
 const WIDE: (f32, f32) = (1120., 640.);
 const CONTROL_HEIGHT: f32 = 32.;
 const MUTE_MEDIA_USAGE: u16 = 0xe2;
+const MAX_UNDO_HISTORY: usize = 64;
 
 /// The colours of one button's entry in the picture or the list.
 struct Entry {
@@ -99,12 +100,19 @@ struct ProfileMeta {
     enabled: bool,
 }
 
-/// A write that waits for the user to say yes, because it would leave them
-/// with a profile that has no left click.
+/// Snapshot of one profile's unapplied state for per-profile undo/redo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DraftState {
+    edit: Option<Edit>,
+    meta: Option<ProfileMeta>,
+}
+
+/// A write or close action that waits for the user to confirm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Risky {
     Apply,
     Activate(ProfileSlot),
+    CloseWindow,
 }
 
 pub struct SettingsView {
@@ -115,6 +123,8 @@ pub struct SettingsView {
     /// profile does not lose them.
     edits: [Option<Edit>; 4],
     meta_edits: [Option<ProfileMeta>; 4],
+    undo_stacks: [Vec<DraftState>; 4],
+    redo_stacks: [Vec<DraftState>; 4],
     save_after_apply: bool,
     busy: bool,
     error: Option<String>,
@@ -134,6 +144,7 @@ pub struct SettingsView {
     record_error: Option<String>,
     focus: FocusHandle,
     confirm: Option<Risky>,
+    allow_close: bool,
     /// The harmless answer to `confirm`. It gets the focus, so that the
     /// question can be answered without a mouse and Enter alone sends nothing.
     back_focus: FocusHandle,
@@ -296,6 +307,8 @@ impl SettingsView {
             snapshot: None,
             edits: [None; 4],
             meta_edits: [None, None, None, None],
+            undo_stacks: std::array::from_fn(|_| Vec::new()),
+            redo_stacks: std::array::from_fn(|_| Vec::new()),
             save_after_apply: true,
             busy: false,
             error: None,
@@ -312,6 +325,7 @@ impl SettingsView {
             record_error: None,
             focus: cx.focus_handle(),
             confirm: None,
+            allow_close: false,
             back_focus: cx.focus_handle(),
             stage: None,
             brightness,
@@ -358,6 +372,13 @@ impl SettingsView {
                 }
             }));
         }
+        let view_weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            view_weak
+                .update(cx, |view, cx| view.request_close(window, cx))
+                .unwrap_or(true)
+        });
+        window.focus(&view.focus, cx);
         view.load(None, window, cx);
         view
     }
@@ -439,6 +460,151 @@ impl SettingsView {
         self.edits[i].is_some() || self.meta_edits[i].is_some()
     }
 
+    fn any_profile_dirty(&self) -> bool {
+        (0..4).any(|i| self.profile_dirty(i))
+    }
+
+    fn push_undo(&mut self, i: usize) {
+        let state = DraftState {
+            edit: self.edits[i],
+            meta: self.meta_edits[i].clone(),
+        };
+        let stack = &mut self.undo_stacks[i];
+        if stack.len() >= MAX_UNDO_HISTORY {
+            stack.remove(0);
+        }
+        stack.push(state);
+        self.redo_stacks[i].clear();
+    }
+
+    fn can_undo(&self) -> bool {
+        self.edit_index()
+            .is_some_and(|i| !self.undo_stacks[i].is_empty())
+    }
+
+    fn can_redo(&self) -> bool {
+        self.edit_index()
+            .is_some_and(|i| !self.redo_stacks[i].is_empty())
+    }
+
+    pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.edit_index() else {
+            return;
+        };
+        let Some(prev) = self.undo_stacks[i].pop() else {
+            return;
+        };
+        self.redo_stacks[i].push(DraftState {
+            edit: self.edits[i],
+            meta: self.meta_edits[i].clone(),
+        });
+        self.edits[i] = prev.edit;
+        self.meta_edits[i] = prev.meta;
+        self.last_outcome = None;
+        self.confirm = None;
+        self.copied_undo = false;
+        self.copied_preview = false;
+        self.stop_recording();
+        self.sync_controls(window, cx);
+        cx.notify();
+    }
+
+    pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.edit_index() else {
+            return;
+        };
+        let Some(next) = self.redo_stacks[i].pop() else {
+            return;
+        };
+        self.undo_stacks[i].push(DraftState {
+            edit: self.edits[i],
+            meta: self.meta_edits[i].clone(),
+        });
+        self.edits[i] = next.edit;
+        self.meta_edits[i] = next.meta;
+        self.last_outcome = None;
+        self.confirm = None;
+        self.copied_undo = false;
+        self.copied_preview = false;
+        self.stop_recording();
+        self.sync_controls(window, cx);
+        cx.notify();
+    }
+
+    pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.allow_close || !self.any_profile_dirty() {
+            return true;
+        }
+        self.confirm = Some(Risky::CloseWindow);
+        window.focus(&self.back_focus, cx);
+        cx.notify();
+        false
+    }
+
+    fn text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.dpi_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .profile_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn handle_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recorder.is_some() {
+            return;
+        }
+        if self.confirm.is_some() {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                self.go_back(window, cx);
+            }
+            return;
+        }
+        let m = &event.keystroke.modifiers;
+        let cmd = if cfg!(target_os = "macos") {
+            m.platform && !m.control && !m.alt
+        } else {
+            m.control && !m.platform && !m.alt
+        };
+        if !cmd {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "r" if !m.shift && !self.busy => {
+                cx.stop_propagation();
+                let slot = self.snapshot.as_ref().map(|s| s.slot);
+                self.load(slot, window, cx);
+            }
+            "enter" if !m.shift && self.dirty() && !self.busy => {
+                cx.stop_propagation();
+                self.apply(window, cx);
+            }
+            "z" if !m.shift && !self.busy && !self.text_input_focused(window, cx) => {
+                cx.stop_propagation();
+                self.undo(window, cx);
+            }
+            "z" if m.shift && !self.busy && !self.text_input_focused(window, cx) => {
+                cx.stop_propagation();
+                self.redo(window, cx);
+            }
+            "y" if !m.shift
+                && !cfg!(target_os = "macos")
+                && !self.busy
+                && !self.text_input_focused(window, cx) =>
+            {
+                cx.stop_propagation();
+                self.redo(window, cx);
+            }
+            _ => {}
+        }
+    }
+
     fn edit_meta(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ProfileMeta)) {
         let (Some(i), Some(base)) = (self.edit_index(), self.base_meta()) else {
             return;
@@ -449,10 +615,12 @@ impl SettingsView {
         if after == before {
             return;
         }
+        self.push_undo(i);
         self.meta_edits[i] = (after != base).then_some(after);
         self.last_outcome = None;
         self.copied_undo = false;
         self.copied_preview = false;
+        self.confirm = None;
         cx.notify();
     }
 
@@ -557,6 +725,7 @@ impl SettingsView {
         if after == before {
             return;
         }
+        self.push_undo(i);
         self.edits[i] = (after.edited != after.base).then_some(after);
         self.last_outcome = None;
         self.copied_undo = false;
@@ -575,6 +744,8 @@ impl SettingsView {
         if let Some(i) = self.edit_index() {
             self.edits[i] = None;
             self.meta_edits[i] = None;
+            self.undo_stacks[i].clear();
+            self.redo_stacks[i].clear();
         }
         self.last_outcome = None;
         self.confirm = None;
@@ -742,6 +913,10 @@ impl SettingsView {
         match write {
             Some(Risky::Apply) => self.send_changes(window, cx),
             Some(Risky::Activate(slot)) => self.send_activate(slot, window, cx),
+            Some(Risky::CloseWindow) => {
+                self.allow_close = true;
+                window.remove_window();
+            }
             None => {}
         }
     }
@@ -823,6 +998,8 @@ impl SettingsView {
                             if clear_meta {
                                 view.meta_edits[idx] = None;
                             }
+                            view.undo_stacks[idx].clear();
+                            view.redo_stacks[idx].clear();
                             view.load(Some(slot), window, cx);
                         }
                     }
@@ -844,6 +1021,9 @@ impl Render for SettingsView {
         let root = div()
             .id("root")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_shortcut(event, window, cx)
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -2576,14 +2756,76 @@ impl SettingsView {
         )
     }
 
-    /// Shown as long as the profile, with its unapplied changes, has no left
-    /// click.
+    /// Shown when closing with unsaved edits, or as long as the profile, with
+    /// its unapplied changes, has no left click.
     fn render_left_click_warning(
         &self,
         wide: bool,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let c = theme::roles(cx);
+        if self.confirm == Some(Risky::CloseWindow) {
+            let dirty_count = (0..4).filter(|&i| self.profile_dirty(i)).count().max(1);
+            let title = if dirty_count == 1 {
+                "Discard unsaved edits in 1 profile and close?".to_owned()
+            } else {
+                format!("Discard unsaved edits in {dirty_count} profiles and close?")
+            };
+            let answers = div()
+                .flex()
+                .flex_none()
+                .gap_2()
+                .child(
+                    Button::new("confirm-back")
+                        .label("Keep editing")
+                        .track_focus(&self.back_focus)
+                        .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
+                )
+                .child(
+                    Button::new("confirm-send")
+                        .label("Close without saving")
+                        .border_color(c.warning)
+                        .text_color(c.warning)
+                        .on_click(cx.listener(|this, _, window, cx| this.go_on(window, cx))),
+                );
+            return Some(
+                div()
+                    .id("close-confirm")
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if this.confirm.is_some() && event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.go_back(window, cx);
+                        }
+                    }))
+                    .flex_none()
+                    .map(|d| if wide { d.px_6() } else { d.px_5() })
+                    .py_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_6()
+                    .border_t_1()
+                    .border_color(c.warning)
+                    .bg(c.warning_fill)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                LiveRegion::new("close-confirm-live", title)
+                                    .assertive()
+                                    .text_color(c.warning),
+                            )
+                            .child(div().text_xs().child(
+                                "Press Enter or Esc to keep editing, or Tab then Enter to close.",
+                            )),
+                    )
+                    .child(answers)
+                    .test_support(),
+            );
+        }
         let slot = self.snapshot.as_ref()?.slot;
         if self.confirm.is_none() && self.draft()?.has_left_click() {
             return None;
@@ -2595,6 +2837,7 @@ impl SettingsView {
             Some(Risky::Activate(_)) => {
                 format!("Make profile {n} active? None of its buttons left-clicks.")
             }
+            Some(Risky::CloseWindow) => unreachable!(),
         };
         let answers = self.confirm.map(|_| {
             div()
@@ -2755,14 +2998,37 @@ impl SettingsView {
                 "Writes changes into flash memory so they persist after power-off",
             ));
         let dirty = self.dirty();
+        let mod_key = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
         let actions = div()
             .flex()
             .flex_none()
             .gap_2()
             .child(
+                Button::new("undo")
+                    .ghost()
+                    .icon(IconName::Undo2)
+                    .accessibility_label("Undo")
+                    .tooltip(format!("Undo ({mod_key}Z)"))
+                    .disabled(!self.can_undo() || self.busy || self.confirm.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))),
+            )
+            .child(
+                Button::new("redo")
+                    .ghost()
+                    .icon(IconName::Redo2)
+                    .accessibility_label("Redo")
+                    .tooltip(format!("Redo ({mod_key}Shift+Z)"))
+                    .disabled(!self.can_redo() || self.busy || self.confirm.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.redo(window, cx))),
+            )
+            .child(
                 Button::new("discard")
                     .label("Discard")
-                    .disabled(!dirty)
+                    .disabled(!dirty || self.confirm.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))),
             )
             .child(
@@ -3861,5 +4127,138 @@ mod tests {
             assert!(window.try_find_by_label("Play/pause").is_some());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn undo_redo_buttons_and_keyboard_shortcuts(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        let mod_prefix = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        click(cx, window, ("dpi-preset", 2usize)); // 1600
+        click(cx, window, ("rate", 2usize)); // 2000 Hz
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 1600);
+            assert_eq!(
+                v.draft().unwrap().function.polling_rate,
+                PollingRate::Hz2000
+            );
+            assert!(v.can_undo());
+            assert!(!v.can_redo());
+        });
+
+        // Undo via button
+        click(cx, window, "undo");
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 1600);
+            assert_eq!(
+                v.draft().unwrap().function.polling_rate,
+                PollingRate::Hz1000
+            );
+            assert!(v.can_redo());
+        });
+
+        // Redo via button
+        click(cx, window, "redo");
+        read(cx, &view, |v| {
+            assert_eq!(
+                v.draft().unwrap().function.polling_rate,
+                PollingRate::Hz2000
+            );
+            assert!(!v.can_redo());
+        });
+
+        // Undo then make a new edit: redo stack clears
+        click(cx, window, "undo");
+        click(cx, window, ("dpi-preset", 3usize)); // 3200
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 3200);
+            assert!(!v.can_redo());
+        });
+
+        // Keyboard shortcuts: undo, redo, apply (preview), reload
+        let undo_key = if mod_prefix == "cmd" {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        let redo_key = if mod_prefix == "cmd" {
+            "cmd-shift-z"
+        } else {
+            "ctrl-shift-z"
+        };
+        let apply_key = if mod_prefix == "cmd" {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        let reload_key = if mod_prefix == "cmd" {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        };
+
+        // Focus root before dispatching global shortcuts
+        cx.update_window(window.into(), |_, window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+        type_key(cx, window, undo_key);
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 1600);
+        });
+        type_key(cx, window, redo_key);
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 3200);
+        });
+        type_key(cx, window, apply_key);
+        read(cx, &view, |v| {
+            assert!(matches!(v.last_outcome, Some(Outcome::Preview { .. })));
+        });
+        type_key(cx, window, reload_key);
+        read(cx, &view, |v| {
+            assert_eq!(v.error, None);
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 3200);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_edits_block_window_close_until_confirmed(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        // Clean window allows close immediately
+        let clean_close = cx
+            .update_window(window.into(), |_, window, cx| {
+                view.update(cx, |v, cx| v.request_close(window, cx))
+            })
+            .unwrap();
+        assert!(clean_close);
+
+        // Dirty window blocks close and shows confirmation banner
+        click(cx, window, ("dpi-preset", 2usize));
+        let blocked = cx
+            .update_window(window.into(), |_, window, cx| {
+                view.update(cx, |v, cx| v.request_close(window, cx))
+            })
+            .unwrap();
+        assert!(!blocked);
+        assert!(shows(cx, window, "close-confirm"));
+
+        // Pressing Escape keeps the window open and clears confirmation
+        type_key(cx, window, "escape");
+        assert!(!shows(cx, window, "close-confirm"));
+        read(cx, &view, |v| assert_eq!(v.confirm, None));
+
+        // Requesting close again and clicking Close without saving removes the window
+        let blocked_again = cx
+            .update_window(window.into(), |_, window, cx| {
+                view.update(cx, |v, cx| v.request_close(window, cx))
+            })
+            .unwrap();
+        assert!(!blocked_again);
+        click(cx, window, "confirm-send");
+        assert!(cx.windows().is_empty());
     }
 }
