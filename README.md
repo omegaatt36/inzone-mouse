@@ -5,8 +5,8 @@ Read (and later change) the settings of a Sony INZONE Mouse-A without Chrome.
 Sony's own tool is a WebHID page that only runs in Chromium browsers. This is
 a Rust CLI that speaks the same HID protocol through hidapi, plus a GPUI
 desktop app on top of the same crates. Both libraries support Linux, macOS and
-Windows, but so far this project has only been built and run on Linux. See
-[macOS](#macos) for what to expect there.
+Windows. This project has been built and run on Linux and, with the fake mouse
+only, on [macOS](#macos). Windows is untried.
 
 **Status:** reads and writes are implemented, but nothing has been checked on a
 real mouse yet. Write commands print the frames they would send unless you add
@@ -22,6 +22,19 @@ real mouse yet. Write commands print the frames they would send unless you add
 | `inzone-gui` | the `inzone-gui` desktop app (GPUI with GPUI Kit components). |
 
 ## Build
+
+Building leaves the programs in `target/`, not on your `PATH`. From the
+repository, run them with `cargo run -p inzone-cli -- <arguments>` and
+`cargo run -p inzone-gui -- <arguments>`. To type `inzone` and `inzone-gui`
+from anywhere, as the examples under [Use](#use) do, install them into
+`~/.cargo/bin`, which rustup adds to `PATH`:
+
+```sh
+cargo install --locked --path crates/inzone-cli   # installs inzone
+cargo install --locked --path crates/inzone-gui   # installs inzone-gui
+```
+
+Run these again after pulling changes. The build needs of each system follow.
 
 ### Linux
 
@@ -41,9 +54,9 @@ without sudo.
 
 ### macOS
 
-**Not tried on a Mac yet.** The steps below come from the libraries' sources
-and docs; [docs/macos.md](docs/macos.md) says which parts are documented and
-which are inferred.
+Both programs have been built and opened on a Mac with the fake mouse. The real
+mouse has not been tried there. [docs/macos.md](docs/macos.md) lists what has
+been seen working and what is still a guess.
 
 ```sh
 xcode-select --install          # C compiler and macOS SDK, if not there yet
