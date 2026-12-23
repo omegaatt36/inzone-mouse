@@ -1,16 +1,26 @@
 # Running on macOS
 
-Nobody has built or run this project on a Mac yet. What follows was read from
-the sources and docs of the libraries it uses, on 2026-12-23. Each point says
-whether it is **documented** (a source states it) or **inferred** (it follows
-from a source, but nobody has watched it happen here).
+Both programs run on a Mac with the fake mouse. Nothing has been tried there
+with a real one. Apart from the list below, this page was read from the sources
+and docs of the libraries, on 2026-12-23. Each point says whether it is
+**documented** (a source states it) or **inferred** (it follows from a source,
+but nobody has watched it happen here).
 
-## What was checked without a Mac
+## What has been tried
 
-The Rust code of all four crates passes `cargo check` for
-`aarch64-apple-darwin` on Linux, with stand-ins for the C compiler and the
-Metal shader file. So the Rust types fit the macOS APIs. hidapi's C code,
-linking, the window and any real HID traffic are untested on macOS.
+Seen working on one Mac on 2026-12-23, with `--fake wired`:
+
+- `inzone-cli` compiles and links, hidapi's C code included, and `inzone info`
+  prints the fake mouse's details.
+- `inzone-gui` compiles, opens its window and draws every section down to the
+  button list, including a Japanese profile name. Writes were locked.
+
+Not tried on macOS yet:
+
+- the real mouse, by cable or dongle, and so any real HID traffic;
+- the Input Monitoring prompt;
+- using the window's controls, and Apply with `--allow-write`;
+- the other CLI commands.
 
 ## Build requirements
 
@@ -42,6 +52,9 @@ cargo run -p inzone-cli -- --fake wired info
 cargo run -p inzone-cli -- --fake wired get
 cargo run -p inzone-gui -- --fake dongle
 ```
+
+Run these from the repository. For plain `inzone` and `inzone-gui` commands,
+install them first, see [Build](../README.md#build).
 
 The fake never opens a HID device, so no permission prompt should appear. The
 app sets up no menu bar yet, so Cmd+Q probably does nothing; closing the window
@@ -102,9 +115,8 @@ receive each other's answers.
 
 ## Please report back
 
-When someone runs this on a Mac, these answers would replace the guesses above:
+These answers would replace the guesses above:
 
-1. Do both crates build with only the Command Line Tools?
-2. Does the GUI window open and draw text?
-3. With the real mouse: the output of `inzone list`, and whether macOS asked
+1. Do both crates build with only the Command Line Tools, without full Xcode?
+2. With the real mouse: the output of `inzone list`, and whether macOS asked
    for Input Monitoring on `inzone info`.
