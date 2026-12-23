@@ -11,7 +11,7 @@ members = [
 version = "0.0.1"
 edition = "2021"
 rust-version = "1.88"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 inzone-core = { path = "crates/inzone-core" }
