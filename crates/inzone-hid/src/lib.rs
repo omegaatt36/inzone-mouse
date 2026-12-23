@@ -27,6 +27,8 @@ pub enum OpenError {
     },
     #[error("no INZONE Mouse-A configuration interface found (is the mouse or its dongle plugged in? `inzone list` shows what the system sees)")]
     NotFound,
+    #[error("found a Mouse-A, but none of its interfaces is on a vendor usage page; try one with --path: {0:?}")]
+    NoVendorPage(Vec<String>),
     #[error("more than one Mouse-A interface matches; pick one with --path: {0:?}")]
     Ambiguous(Vec<String>),
 }
@@ -121,54 +123,170 @@ impl Hid {
         Ok(buf[..len].to_vec())
     }
 
-    /// Opens the mouse's configuration interface: the one at `path` if given,
-    /// otherwise the only Mouse-A interface on a vendor usage page.
+    /// Opens the interface that [`pick_interface`] chooses.
     pub fn open_mouse(&self, path: Option<&str>) -> Result<Mouse<HidPort>, OpenError> {
-        let info = match path {
-            Some(p) => self
-                .devices()
-                .into_iter()
-                .find(|d| d.path == p)
-                .ok_or(OpenError::NotFound)?,
-            None => {
-                let mut found: Vec<DeviceInfo> = self
-                    .devices()
-                    .into_iter()
-                    .filter(|d| d.link.is_some() && d.is_vendor_page())
-                    .collect();
-                match found.len() {
-                    0 => return Err(OpenError::NotFound),
-                    1 => found.remove(0),
-                    _ => {
-                        return Err(OpenError::Ambiguous(
-                            found.into_iter().map(|d| d.path).collect(),
-                        ))
-                    }
-                }
-            }
-        };
+        let devices = self.devices();
+        let info = pick_interface(&devices, path)?;
         let dev = self.open_path(&info.path)?;
-        Ok(Mouse::new(HidPort(dev), info.path, info.link))
+        Ok(Mouse::new(HidPort(dev), &info.path, info.link))
     }
+}
+
+/// Chooses the interface that takes the configuration reports: the one at
+/// `path` if given, otherwise the only Mouse-A interface on a vendor usage
+/// page. That page is a guess until a real mouse has been seen.
+fn pick_interface<'a>(
+    devices: &'a [DeviceInfo],
+    path: Option<&str>,
+) -> Result<&'a DeviceInfo, OpenError> {
+    if let Some(path) = path {
+        return devices
+            .iter()
+            .find(|d| d.path == path)
+            .ok_or(OpenError::NotFound);
+    }
+
+    let mice: Vec<&DeviceInfo> = devices.iter().filter(|d| d.link.is_some()).collect();
+    let mut found: Vec<&DeviceInfo> = mice
+        .iter()
+        .copied()
+        .filter(|d| d.is_vendor_page())
+        .collect();
+    // hidapi lists an interface once for each of its top-level collections,
+    // all with the same path.
+    found.sort_by_key(|d| &d.path);
+    found.dedup_by_key(|d| &d.path);
+    match found[..] {
+        [one] => Ok(one),
+        [] if mice.is_empty() => Err(OpenError::NotFound),
+        [] => Err(OpenError::NoVendorPage(paths(&mice))),
+        _ => Err(OpenError::Ambiguous(paths(&found))),
+    }
+}
+
+fn paths(devices: &[&DeviceInfo]) -> Vec<String> {
+    let mut paths: Vec<String> = devices.iter().map(|d| d.path.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// The mouse's reports are not numbered. hidapi wants a 0 in place of the
+/// number when writing, and leaves it out when reading.
+const REPORT_ID: u8 = 0;
+
+fn output_report(frame: &[u8; FRAME_LEN]) -> [u8; FRAME_LEN + 1] {
+    let mut out = [REPORT_ID; FRAME_LEN + 1];
+    out[1..].copy_from_slice(frame);
+    out
 }
 
 pub struct HidPort(HidDevice);
 
 impl Port for HidPort {
     fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError> {
-        // hidapi wants the report ID first; this device uses none, so 0.
-        let mut out = [0u8; FRAME_LEN + 1];
-        out[1..].copy_from_slice(frame);
-        self.0.write(&out)?;
+        self.0.write(&output_report(frame))?;
         Ok(())
     }
 
     fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PortError> {
-        let mut buf = [0u8; FRAME_LEN];
+        // One byte more than a frame: if the reports are numbered after all,
+        // the number comes first, and a cut-off report would hide that.
+        let mut buf = [0u8; FRAME_LEN + 1];
         let ms = i32::try_from(timeout.as_millis())
             .unwrap_or(i32::MAX)
             .max(1);
         let n = self.0.read_timeout(&mut buf, ms)?;
         Ok((n > 0).then(|| buf[..n].to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interface(path: &str, pid: u16, usage_page: u16) -> DeviceInfo {
+        DeviceInfo {
+            path: path.to_owned(),
+            vid: ids::SONY_VID,
+            pid,
+            usage_page,
+            usage: 1,
+            interface: 0,
+            manufacturer: None,
+            product: None,
+            link: ids::link_for(ids::SONY_VID, pid),
+        }
+    }
+
+    /// What a gaming mouse usually looks like: pointer, keyboard, vendor.
+    fn mouse() -> Vec<DeviceInfo> {
+        vec![
+            interface("/dev/hidraw0", ids::PID_WIRED, 0x0001),
+            interface("/dev/hidraw1", ids::PID_WIRED, 0x000c),
+            interface("/dev/hidraw2", ids::PID_WIRED, 0xff00),
+        ]
+    }
+
+    #[test]
+    fn it_picks_the_only_vendor_interface_of_a_mouse_a() {
+        let mut devices = mouse();
+        // A Sony keyboard has a vendor page too.
+        devices.insert(0, interface("/dev/hidraw9", 0x0fb0, 0xff00));
+        let picked = pick_interface(&devices, None).unwrap();
+        assert_eq!(picked.path, "/dev/hidraw2");
+        assert_eq!(picked.link, Some(Link::Wired));
+    }
+
+    #[test]
+    fn one_interface_with_two_vendor_collections_is_not_ambiguous() {
+        let mut devices = mouse();
+        devices.push(interface("/dev/hidraw2", ids::PID_WIRED, 0xff01));
+        assert_eq!(pick_interface(&devices, None).unwrap().path, "/dev/hidraw2");
+    }
+
+    #[test]
+    fn cable_and_dongle_together_need_a_choice() {
+        let mut devices = mouse();
+        devices.push(interface("/dev/hidraw5", ids::PID_DONGLE, 0xff00));
+        match pick_interface(&devices, None) {
+            Err(OpenError::Ambiguous(paths)) => {
+                assert_eq!(paths, ["/dev/hidraw2", "/dev/hidraw5"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let picked = pick_interface(&devices, Some("/dev/hidraw5")).unwrap();
+        assert_eq!(picked.link, Some(Link::Dongle));
+    }
+
+    #[test]
+    fn a_mouse_without_a_vendor_page_is_told_apart_from_no_mouse() {
+        let devices = &mouse()[..2];
+        match pick_interface(devices, None) {
+            Err(OpenError::NoVendorPage(paths)) => {
+                assert_eq!(paths, ["/dev/hidraw0", "/dev/hidraw1"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            pick_interface(&[], None),
+            Err(OpenError::NotFound)
+        ));
+        // The way out: any interface can be named.
+        assert!(pick_interface(devices, Some("/dev/hidraw1")).is_ok());
+        assert!(matches!(
+            pick_interface(devices, Some("/dev/hidraw7")),
+            Err(OpenError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn a_frame_goes_out_behind_the_report_id() {
+        let mut frame = [0u8; FRAME_LEN];
+        frame[0] = 0xa0;
+        frame[63] = 0x77;
+        let report = output_report(&frame);
+        assert_eq!(report.len(), 65);
+        assert_eq!((report[0], report[1], report[64]), (0, 0xa0, 0x77));
     }
 }
