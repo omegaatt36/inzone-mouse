@@ -27,8 +27,51 @@ pub enum Source {
     Hid { path: Option<String> },
 }
 
-/// Gets the mouse, or why there is none.
-type Job = Box<dyn FnOnce(Result<&AnyMouse>) + Send>;
+type Opener = Box<dyn FnMut() -> Result<AnyMouse, OpenError> + Send>;
+
+/// The worker's side of the mouse. It is opened on first use and again once
+/// the port has failed, so a mouse that is plugged in late, or taken out and
+/// put back, is picked up.
+struct Connection {
+    open: Opener,
+    allow_writes: bool,
+    mouse: Option<AnyMouse>,
+}
+
+impl Connection {
+    fn run<R>(&mut self, f: impl FnOnce(&AnyMouse) -> Result<R>) -> Result<R> {
+        let mouse = match self.mouse.take() {
+            Some(mouse) => mouse,
+            None => {
+                // Only the message: its source is already part of it.
+                let mouse = (self.open)().map_err(|err| anyhow!("{err}"))?;
+                if self.allow_writes {
+                    mouse.allow_writes()
+                } else {
+                    mouse
+                }
+            }
+        };
+        let result = f(&mouse);
+        if !mouse.port_failed() {
+            self.mouse = Some(mouse);
+        }
+        result
+    }
+
+    /// Like `run`, but starts over on a newly opened mouse if the one from
+    /// before turns out to be gone.
+    fn run_again_if_gone<R>(&mut self, f: impl Fn(&AnyMouse) -> Result<R>) -> Result<R> {
+        let was_open = self.mouse.is_some();
+        let result = self.run(&f);
+        if was_open && self.mouse.is_none() {
+            return self.run(f);
+        }
+        result
+    }
+}
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
 /// A handle to the worker. Cheap to clone; the worker stops when the last
 /// handle is dropped.
@@ -42,10 +85,23 @@ impl DeviceHandle {
     /// Starts the worker. Opening the device happens on the worker, so a
     /// missing mouse shows up as an error on each call, not here.
     pub fn spawn(source: Source, allow_writes: bool) -> Self {
+        Self::spawn_with(Box::new(move || source.open()), allow_writes)
+    }
+
+    fn spawn_with(open: Opener, allow_writes: bool) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
         thread::Builder::new()
             .name("inzone-device".into())
-            .spawn(move || run_worker(source, allow_writes, inbox))
+            .spawn(move || {
+                let mut connection = Connection {
+                    open,
+                    allow_writes,
+                    mouse: None,
+                };
+                for job in inbox {
+                    job(&mut connection);
+                }
+            })
             .expect("spawn device thread");
         Self {
             jobs,
@@ -59,42 +115,40 @@ impl DeviceHandle {
 
     /// Runs `f` on the worker and blocks until it answers. Call it from a
     /// background task, never from the UI thread.
-    pub fn call<R: Send + 'static>(
+    ///
+    /// If the mouse goes away meanwhile, this fails and the next call opens it
+    /// again. A write is not repeated by itself, since part of it may have
+    /// gone through.
+    pub fn write<R: Send + 'static>(
         &self,
         f: impl FnOnce(&AnyMouse) -> Result<R> + Send + 'static,
     ) -> Result<R> {
+        self.call(move |connection| connection.run(f))
+    }
+
+    /// Like [`write`](Self::write), but for reads only: a mouse that was taken
+    /// out and put back since the last call is opened again and `f` repeated.
+    pub fn read<R: Send + 'static>(
+        &self,
+        f: impl Fn(&AnyMouse) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.call(move |connection| connection.run_again_if_gone(f))
+    }
+
+    fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
         let (reply, answer) = mpsc::sync_channel(1);
         self.jobs
-            .send(Box::new(move |mouse| {
+            .send(Box::new(move |connection| {
                 // The caller may have gone away; nothing to do then.
-                let _ = reply.send(mouse.and_then(f));
+                let _ = reply.send(f(connection));
             }))
             .map_err(|_| anyhow!("device thread has stopped"))?;
         answer
             .recv()
             .map_err(|_| anyhow!("device thread stopped before answering"))?
-    }
-}
-
-fn run_worker(source: Source, allow_writes: bool, inbox: mpsc::Receiver<Job>) {
-    // Opened on first use and retried after a failure, so "Try again" picks up
-    // a mouse plugged in after start-up.
-    let mut mouse: Option<AnyMouse> = None;
-    for job in inbox {
-        if mouse.is_none() {
-            match source.open() {
-                Ok(m) if allow_writes => mouse = Some(m.allow_writes()),
-                Ok(m) => mouse = Some(m),
-                Err(err) => {
-                    // Only the message: its source is already part of it.
-                    job(Err(anyhow!("{err}")));
-                    continue;
-                }
-            }
-        }
-        if let Some(m) = &mouse {
-            job(Ok(m));
-        }
     }
 }
 
@@ -209,7 +263,11 @@ pub fn activate(device: &AnyMouse, writes_allowed: bool, slot: ProfileSlot) -> R
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     use inzone_core::settings::Dpi;
+    use inzone_transport::fake::{FakeState, Fault};
 
     use super::*;
 
@@ -219,7 +277,7 @@ mod tests {
 
     #[test]
     fn snapshot_reads_the_active_profile_from_the_fake() {
-        let snap = fake(false).call(|d| read_snapshot(d, None)).unwrap();
+        let snap = fake(false).read(|d| read_snapshot(d, None)).unwrap();
         assert_eq!(snap.slot.get(), 1);
         assert_eq!(snap.wireless_connected, Some(true));
         assert_eq!(snap.profiles.len(), 4);
@@ -233,7 +291,7 @@ mod tests {
         let slot = ProfileSlot::new(2).unwrap();
         let frame = write::dpi(slot, Dpi::new(2400).unwrap());
         let outcome = device
-            .call(move |d| apply(d, false, slot, &[frame], true))
+            .write(move |d| apply(d, false, slot, &[frame], true))
             .unwrap();
         assert_eq!(
             outcome,
@@ -242,7 +300,7 @@ mod tests {
                 then_save: true
             }
         );
-        let snap = device.call(move |d| read_snapshot(d, Some(slot))).unwrap();
+        let snap = device.read(move |d| read_snapshot(d, Some(slot))).unwrap();
         assert_eq!(snap.settings.unwrap().function.dpi.get(), 1600);
     }
 
@@ -252,7 +310,7 @@ mod tests {
         let slot = ProfileSlot::new(2).unwrap();
         let frame = write::dpi(slot, Dpi::new(2400).unwrap());
         let outcome = device
-            .call(move |d| apply(d, true, slot, &[frame], true))
+            .write(move |d| apply(d, true, slot, &[frame], true))
             .unwrap();
         assert_eq!(
             outcome,
@@ -261,7 +319,7 @@ mod tests {
                 saved: true
             }
         );
-        let snap = device.call(move |d| read_snapshot(d, Some(slot))).unwrap();
+        let snap = device.read(move |d| read_snapshot(d, Some(slot))).unwrap();
         assert_eq!(snap.settings.unwrap().function.dpi.get(), 2400);
     }
 
@@ -271,7 +329,110 @@ mod tests {
         // still be stopped by Mouse::set.
         let device = fake(false);
         let slot = ProfileSlot::new(1).unwrap();
-        let err = device.call(move |d| activate(d, true, slot)).unwrap_err();
+        let err = device.write(move |d| activate(d, true, slot)).unwrap_err();
         assert!(err.to_string().contains("locked"), "{err}");
+    }
+
+    /// A device whose mouse is, each time it has to be opened, the next of
+    /// `opened`. Also counts how often that happened.
+    fn replugged(
+        opened: Vec<Result<FakeState, OpenError>>,
+        allow_writes: bool,
+    ) -> (DeviceHandle, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        let mut opened = opened.into_iter();
+        let open = move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let state = opened.next().expect("opened more often than expected")?;
+            Ok(FakeMouse::mouse_with(state).boxed())
+        };
+        (
+            DeviceHandle::spawn_with(Box::new(open), allow_writes),
+            count,
+        )
+    }
+
+    /// Answers `answered` requests and is then unplugged.
+    fn unplugged_after(answered: usize) -> FakeState {
+        let mut state = FakeState::new(Link::Wired);
+        state.faults = vec![None; answered].into();
+        state.faults.push_back(Some(Fault::Unplugged));
+        state
+    }
+
+    fn battery(device: &DeviceHandle) -> Result<Vec<u8>> {
+        device.read(|d| Ok(d.get(GetIndex::Battery, 0)?))
+    }
+
+    #[test]
+    fn a_mouse_put_back_in_is_read_without_a_restart() {
+        let (device, opened) = replugged(
+            vec![Ok(unplugged_after(1)), Ok(FakeState::new(Link::Wired))],
+            false,
+        );
+        battery(&device).unwrap();
+        // Taken out and put back here.
+        battery(&device).unwrap();
+        battery(&device).unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_missing_mouse_is_an_error_until_it_is_back() {
+        let (device, _) = replugged(
+            vec![
+                Ok(unplugged_after(1)),
+                Err(OpenError::NotFound),
+                Err(OpenError::NotFound),
+                Ok(FakeState::new(Link::Wired)),
+            ],
+            false,
+        );
+        battery(&device).unwrap();
+        for _ in 0..2 {
+            let err = battery(&device).unwrap_err();
+            assert!(err.to_string().contains("plugged in?"), "{err}");
+        }
+        battery(&device).unwrap();
+    }
+
+    #[test]
+    fn a_write_cut_off_by_unplugging_is_not_repeated() {
+        let slot = ProfileSlot::new(1).unwrap();
+        // The DPI goes through, the first read for the save does not.
+        let (device, opened) = replugged(
+            vec![Ok(unplugged_after(1)), Ok(FakeState::new(Link::Wired))],
+            true,
+        );
+        let send = |dpi: u32| {
+            let frame = write::dpi(slot, Dpi::new(dpi).unwrap());
+            device.write(move |d| apply(d, true, slot, &[frame], true))
+        };
+        send(2400).unwrap_err();
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        let dpi = |d: &AnyMouse| Ok(d.settings(ProfileSlot::new(1)?)?.function.dpi.get());
+        assert_eq!(device.read(dpi).unwrap(), 800);
+        // Writing works on the mouse that was opened again.
+        send(1600).unwrap();
+        assert_eq!(device.read(dpi).unwrap(), 1600);
+    }
+
+    #[test]
+    fn a_refusal_or_silence_keeps_the_mouse_open() {
+        let mut state = FakeState::new(Link::Wired);
+        state.faults = vec![
+            Some(Fault::Refused(4)),
+            Some(Fault::Lost),
+            Some(Fault::Lost),
+            Some(Fault::Lost),
+        ]
+        .into();
+        let (device, opened) = replugged(vec![Ok(state)], false);
+        battery(&device).unwrap_err();
+        battery(&device).unwrap_err();
+        battery(&device).unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 }

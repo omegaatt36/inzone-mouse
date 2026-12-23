@@ -12,6 +12,7 @@
 pub mod fake;
 pub mod recording;
 
+use std::cell::Cell;
 use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -132,6 +133,7 @@ pub struct Mouse<P> {
     link: Option<Link>,
     send_gap: Duration,
     writes_allowed: bool,
+    port_failed: Cell<bool>,
 }
 
 impl<P: Port> Mouse<P> {
@@ -142,6 +144,7 @@ impl<P: Port> Mouse<P> {
             link,
             send_gap: SEND_GAP,
             writes_allowed: false,
+            port_failed: Cell::new(false),
         }
     }
 
@@ -166,6 +169,7 @@ impl<P: Port> Mouse<P> {
             link: self.link,
             send_gap: self.send_gap,
             writes_allowed: self.writes_allowed,
+            port_failed: self.port_failed,
         }
     }
 
@@ -174,6 +178,13 @@ impl<P: Port> Mouse<P> {
         P: 'static,
     {
         self.map_port(|port| Box::new(port) as Box<dyn Port>)
+    }
+
+    /// Whether the port itself has failed, which is what unplugging looks
+    /// like. The mouse then has to be opened again. A refusal or a missing
+    /// answer does not count.
+    pub fn port_failed(&self) -> bool {
+        self.port_failed.get()
     }
 
     pub fn path(&self) -> &str {
@@ -249,7 +260,10 @@ impl<P: Port> Mouse<P> {
         for attempt in 1..=ATTEMPTS {
             thread::sleep(self.send_gap);
             self.discard_until_quiet_for(Duration::ZERO);
-            self.port.write(&encoded).map_err(TransportError::Write)?;
+            self.port.write(&encoded).map_err(|err| {
+                self.port_failed.set(true);
+                TransportError::Write(err)
+            })?;
             let Some(answer) = self.collect(request, &done, &mut ignored).transpose() else {
                 continue;
             };
@@ -272,7 +286,11 @@ impl<P: Port> Mouse<P> {
         let mut got = Vec::new();
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            let Some(raw) = self.port.read(left).map_err(TransportError::Read)? else {
+            let raw = self.port.read(left).map_err(|err| {
+                self.port_failed.set(true);
+                TransportError::Read(err)
+            })?;
+            let Some(raw) = raw else {
                 break;
             };
             // Skip anything that is not a valid frame, as the web app does.
@@ -600,10 +618,12 @@ mod tests {
     fn unplugging_is_an_error_at_once() {
         let mouse = faulty([None, Some(Fault::Unplugged)]);
         mouse.get(GetIndex::Battery, 0).unwrap();
+        assert!(!mouse.port_failed());
         assert!(matches!(
             mouse.get(GetIndex::Battery, 0),
             Err(TransportError::Write(_))
         ));
+        assert!(mouse.port_failed());
         assert_eq!(mouse.port().sent().len(), 1);
     }
 
