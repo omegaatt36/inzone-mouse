@@ -208,3 +208,10 @@ Save profile is three packets with part numbers 0, 1, 2 (Seen):
 
 For 3 to 5, capture the web app with `tools/webhid-logger.js` while changing
 one control at a time, then compare with `inzone capture <file> --diff`.
+
+For 2 and 5, `inzone --log info.jsonl info` and `inzone --log get.jsonl get`
+keep the bytes even when nothing can be decoded. With the profile names changed
+to something harmless, such a log can be committed and played back through
+`inzone_transport::recording::ReplayPort`, so tests check the decoders against
+a real mouse. A name's characters are in the answers to get 2, and its length
+in part 0.

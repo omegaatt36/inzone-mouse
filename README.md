@@ -112,7 +112,18 @@ the CLI works end to end without hardware, but not that the doc matches the
 real mouse.
 
 `capture` reads logs from `tools/webhid-logger.js`, a snippet to paste into the
-DevTools console of INZONE Hub for web that records every HID report.
+DevTools console of INZONE Hub for web that records every HID report. Add
+`--log <file>` to `info`, `get`, `set` or `save` to record this program's own
+traffic in the same format:
+
+```sh
+inzone --log info.jsonl info
+inzone capture info.jsonl
+```
+
+A log holds everything the mouse said, your profile names included, so look
+through it before you share it or commit it. Git ignores `*.jsonl` in the top
+folder and everything in `captures/`.
 
 ## Desktop app
 
