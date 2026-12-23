@@ -3,6 +3,7 @@ name = "inzone-gui"
 description = "Desktop settings app for the Sony INZONE Mouse-A, built on GPUI."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version = "1.100"
 
 [[bin]]
