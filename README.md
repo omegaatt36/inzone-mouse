@@ -12,6 +12,9 @@ Windows, but so far this project has only been built and run on Linux. See
 real mouse yet. Write commands print the frames they would send unless you add
 `--allow-write`. The protocol is in [docs/protocol.md](docs/protocol.md).
 
+**Unofficial:** this project is not made, endorsed or sponsored by Sony. Read the
+[disclaimer](#disclaimer) before writing to a mouse.
+
 ## Crates
 
 | crate | role |
@@ -117,3 +120,27 @@ components (tabs, button groups, switches, slider, selects, theme). GPUI Kit
 minor releases, so `gpui-kit` is pinned to an exact version (`=1.1.0`) and
 brings the matching GPUI with it. Upgrading is a deliberate change to the
 workspace `Cargo.toml`, not something `cargo update` does by itself.
+
+## Disclaimer
+
+This is an independent, unofficial project. It is not affiliated with, endorsed
+by or sponsored by Sony. "Sony" and "INZONE" are trademarks of Sony Group
+Corporation or its affiliates. They are used here only to say which mouse the
+software works with.
+
+- **No warranty.** The software is provided as is, and you use it at your own
+  risk. Nothing has been checked on a real mouse yet, so a write may leave the
+  mouse misconfigured or not working. Using unofficial tools may also affect
+  its warranty.
+- **Writes are off by default.** Nothing that changes a setting is sent without
+  `--allow-write`. Firmware update and dongle pairing cannot be sent at all.
+- **How the protocol was worked out.** By reading the JavaScript that INZONE
+  Hub for web sends to the browser, so that the mouse can also be used without
+  Chrome. No access control was bypassed. [docs/protocol.md](docs/protocol.md)
+  describes the result in our own words and marks what is still a guess.
+- **No Sony material.** This repository contains no Sony code, firmware, images
+  or logos. The docs and comments mention a few of Sony's names for fields, to
+  identify them. Please keep it that way when contributing, and do not attach
+  Sony's files to issues or pull requests.
+
+For supported software and firmware updates, use Sony's own INZONE Hub.
