@@ -10,18 +10,63 @@ use gpui_kit::Keystroke;
 use inzone_core::read::KeyAction;
 use inzone_core::write::key_usage_allowed;
 
-const CTRL: u8 = 0x01;
-const SHIFT: u8 = 0x02;
-const ALT: u8 = 0x04;
-const GUI: u8 = 0x08;
+pub const CTRL: u8 = 0x01;
+pub const SHIFT: u8 = 0x02;
+pub const ALT: u8 = 0x04;
+pub const GUI: u8 = 0x08;
+pub const RCTRL: u8 = 0x10;
+pub const RSHIFT: u8 = 0x20;
+pub const RALT: u8 = 0x40;
+pub const RGUI: u8 = 0x80;
 
-const GUI_LABEL: &str = if cfg!(target_os = "macos") {
+pub const GUI_LABEL: &str = if cfg!(target_os = "macos") {
     "Cmd"
 } else if cfg!(target_os = "windows") {
     "Win"
 } else {
     "Super"
 };
+
+/// Modifier bit values paired with display labels, left side first.
+pub fn modifier_choices() -> [(u8, String); 8] {
+    [
+        (CTRL, "Ctrl".to_owned()),
+        (SHIFT, "Shift".to_owned()),
+        (ALT, "Alt".to_owned()),
+        (GUI, GUI_LABEL.to_owned()),
+        (RCTRL, "Right Ctrl".to_owned()),
+        (RSHIFT, "Right Shift".to_owned()),
+        (RALT, "Right Alt".to_owned()),
+        (RGUI, format!("Right {GUI_LABEL}")),
+    ]
+}
+
+/// Extra allowed HID keyboard usages that GPUI key recording cannot distinguish
+/// or does not report directly (locks, numpad, menu, power).
+const EXTRA_USAGES: [(u8, &str); 20] = [
+    (0x39, "Caps Lock"),
+    (0x47, "Scroll Lock"),
+    (0x53, "Num Lock"),
+    (0x54, "Numpad /"),
+    (0x55, "Numpad *"),
+    (0x56, "Numpad -"),
+    (0x57, "Numpad +"),
+    (0x58, "Numpad Enter"),
+    (0x59, "Numpad 1"),
+    (0x5a, "Numpad 2"),
+    (0x5b, "Numpad 3"),
+    (0x5c, "Numpad 4"),
+    (0x5d, "Numpad 5"),
+    (0x5e, "Numpad 6"),
+    (0x5f, "Numpad 7"),
+    (0x60, "Numpad 8"),
+    (0x61, "Numpad 9"),
+    (0x62, "Numpad 0"),
+    (0x63, "Numpad ."),
+    (0x65, "Menu"),
+];
+
+const EXTRA_USAGES_TAIL: [(u8, &str); 2] = [(0x66, "Power"), (0x67, "Numpad =")];
 
 /// GPUI key name, label, HID usage. Letters, digits and F-keys are computed.
 const NAMED: [(&str, &str, u8); 28] = [
@@ -141,18 +186,35 @@ pub fn shortcut(keystroke: &Keystroke) -> Option<KeyAction> {
     })
 }
 
-fn usage_label(usage: u8) -> String {
+pub fn usage_label(usage: u8) -> String {
     match usage {
         0x04..=0x1d => char::from(b'A' + usage - 0x04).to_string(),
         0x1e..=0x26 => char::from(b'1' + usage - 0x1e).to_string(),
         0x27 => "0".to_owned(),
         0x3a..=0x45 => format!("F{}", usage - 0x3a + 1),
         0x68..=0x73 => format!("F{}", usage - 0x68 + 13),
-        _ => match NAMED.iter().find(|k| k.2 == usage) {
-            Some((_, label, _)) => (*label).to_owned(),
-            None => format!("Key {usage:#04x}"),
-        },
+        _ => {
+            if let Some((_, label, _)) = NAMED.iter().find(|k| k.2 == usage) {
+                (*label).to_owned()
+            } else if let Some((_, label)) = EXTRA_USAGES
+                .iter()
+                .chain(EXTRA_USAGES_TAIL.iter())
+                .find(|k| k.0 == usage)
+            {
+                (*label).to_owned()
+            } else {
+                format!("Key {usage:#04x}")
+            }
+        }
     }
+}
+
+/// Every HID keyboard usage allowed by `inzone-core`, paired with its label.
+pub fn all_key_choices() -> Vec<(u8, String)> {
+    (0x04..=0x73u8)
+        .filter(|&u| key_usage_allowed(u))
+        .map(|u| (u, usage_label(u)))
+        .collect()
 }
 
 /// The keys of a stored shortcut, modifiers first.
@@ -225,6 +287,17 @@ mod tests {
     fn parts_put_modifiers_first_and_tell_the_sides_apart() {
         assert_eq!(parts(CTRL | SHIFT, 0x06), ["Ctrl", "Shift", "C"]);
         assert_eq!(parts(0x10, 0x3a), ["Right Ctrl", "F1"]);
-        assert_eq!(parts(0, 0x47), ["Key 0x47"]);
+        assert_eq!(parts(0, 0x47), ["Scroll Lock"]);
+        assert_eq!(parts(0, 0x32), ["Key 0x32"]);
+    }
+
+    #[test]
+    fn every_allowed_usage_has_a_human_label() {
+        let choices = all_key_choices();
+        assert!(!choices.is_empty());
+        for (usage, label) in choices {
+            assert!(key_usage_allowed(usage), "{usage:#04x}");
+            assert!(!label.starts_with("Key 0x"), "{usage:#04x}: {label}");
+        }
     }
 }
