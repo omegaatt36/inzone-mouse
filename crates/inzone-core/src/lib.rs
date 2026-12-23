@@ -7,6 +7,7 @@
 pub mod capture;
 pub mod frame;
 pub mod ids;
+pub mod left_click;
 pub mod read;
 pub mod settings;
 pub mod write;

@@ -3,11 +3,12 @@ mod args;
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use inzone_core::capture;
 use inzone_core::frame::{Frame, GetIndex};
 use inzone_core::ids::Link;
+use inzone_core::left_click;
 use inzone_core::read::{self, ButtonMode, KeyAction, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
 use inzone_core::write;
@@ -87,6 +88,9 @@ enum Command {
         /// Save button does.
         #[arg(long, global = true)]
         save: bool,
+        /// Go on even if the profile ends up with no left click.
+        #[arg(long, global = true)]
+        allow_no_left_click: bool,
         #[command(subcommand)]
         what: SetWhat,
     },
@@ -98,6 +102,9 @@ enum Command {
         path: Option<String>,
         #[arg(long)]
         allow_write: bool,
+        /// Go on even if the profile has no left click.
+        #[arg(long)]
+        allow_no_left_click: bool,
     },
     /// Summarize a WebHID capture written by tools/webhid-logger.js.
     Capture {
@@ -181,21 +188,33 @@ fn main() -> Result<()> {
             path,
             allow_write,
             save,
+            allow_no_left_click,
             what,
         } => {
             let requested = profile.map(ProfileSlot::new).transpose()?;
+            let permit = Permit {
+                write: allow_write,
+                no_left_click: allow_no_left_click,
+            };
             with_mouse_writable(cli.fake, path.as_deref(), allow_write, |m| {
-                set(m, requested, &what, save, allow_write)
+                set(m, requested, &what, save, permit)
             })
         }
         Command::Save {
             profile,
             path,
             allow_write,
+            allow_no_left_click,
         } => {
             let requested = profile.map(ProfileSlot::new).transpose()?;
+            let permit = Permit {
+                write: allow_write,
+                no_left_click: allow_no_left_click,
+            };
             with_mouse_writable(cli.fake, path.as_deref(), allow_write, |m| {
                 let slot = resolve_profile(m, requested)?;
+                let (modes, targets) = buttons(m, slot)?;
+                check_left_click(slot, &modes, &targets, permit)?;
                 send(m, &save_frames(m, slot)?, allow_write)
             })
         }
@@ -284,12 +303,49 @@ fn send(mouse: &dyn Device, frames: &[Frame], allow_write: bool) -> Result<()> {
     Ok(())
 }
 
+/// What the user allowed on the command line.
+#[derive(Clone, Copy)]
+struct Permit {
+    write: bool,
+    no_left_click: bool,
+}
+
+fn buttons(mouse: &dyn Device, slot: ProfileSlot) -> Result<([ButtonMode; 5], [KeyAction; 5])> {
+    let p = slot.get();
+    Ok((
+        read::button_modes(&mouse.get(GetIndex::ButtonsType, p)?)?,
+        read::key_actions(&mouse.get(GetIndex::ButtonsRedefinedKey, p)?)?,
+    ))
+}
+
+/// Warns when the profile would end up with these buttons and none of them is
+/// a left click, and stops a real write unless the user allowed it.
+fn check_left_click(
+    slot: ProfileSlot,
+    modes: &[ButtonMode; 5],
+    targets: &[KeyAction; 5],
+    permit: Permit,
+) -> Result<()> {
+    if left_click::has_left_click(modes, targets) {
+        return Ok(());
+    }
+    let problem = format!(
+        "no button would left-click in profile {}. To undo that without a mouse, run:\n  {}",
+        slot.get(),
+        left_click::undo_command(slot)
+    );
+    if permit.write && !permit.no_left_click {
+        bail!("{problem}\nNothing was sent. Add --allow-no-left-click to go on.");
+    }
+    eprintln!("warning: {problem}");
+    Ok(())
+}
+
 /// The save frames for a profile, built from what the mouse reports now.
 fn save_frames(mouse: &dyn Device, slot: ProfileSlot) -> Result<Vec<Frame>> {
     let p = slot.get();
     let pf = read::profile_function(&mouse.get(GetIndex::ProfileFunction, p)?)?;
-    let modes = read::button_modes(&mouse.get(GetIndex::ButtonsType, p)?)?;
-    let targets = read::key_actions(&mouse.get(GetIndex::ButtonsRedefinedKey, p)?)?;
+    let (modes, targets) = buttons(mouse, slot)?;
     Ok(write::save_profile(slot, &pf, &modes, &targets)?)
 }
 
@@ -298,10 +354,14 @@ fn set(
     requested: Option<ProfileSlot>,
     what: &SetWhat,
     save: bool,
-    allow_write: bool,
+    permit: Permit,
 ) -> Result<()> {
+    let allow_write = permit.write;
     if let SetWhat::ActiveProfile { profile } = what {
-        let frame = write::active_profile(ProfileSlot::new(*profile)?);
+        let slot = ProfileSlot::new(*profile)?;
+        let (modes, targets) = buttons(mouse, slot)?;
+        check_left_click(slot, &modes, &targets, permit)?;
+        let frame = write::active_profile(slot);
         return send(mouse, &[frame], allow_write);
     }
 
@@ -338,10 +398,30 @@ fn set(
         }
         SetWhat::Button { button, action } => {
             let (mode, target) = args::button_action(action)?;
-            write::button(slot, args::button_number(button)?, mode, target)?
+            let number = args::button_number(button)?;
+            let frame = write::button(slot, number, mode, target)?;
+            let i = usize::from(number - 1);
+            let with_change = |(mut modes, mut targets): ([_; 5], [_; 5])| {
+                modes[i] = mode;
+                targets[i] = target.unwrap_or(KeyAction::None);
+                (modes, targets)
+            };
+            // Giving a button the left click is always fine, so the way back
+            // does not depend on the mouse reporting its buttons properly.
+            let (modes, targets) = with_change(([ButtonMode::Off; 5], [KeyAction::None; 5]));
+            if !left_click::has_left_click(&modes, &targets) {
+                let (modes, targets) = with_change(buttons(mouse, slot)?);
+                check_left_click(slot, &modes, &targets, permit)?;
+            }
+            frame
         }
         SetWhat::ActiveProfile { .. } => unreachable!("handled above"),
     };
+    if save && !matches!(what, SetWhat::Button { .. }) {
+        // Saving also writes the buttons as they are now.
+        let (modes, targets) = buttons(mouse, slot)?;
+        check_left_click(slot, &modes, &targets, permit)?;
+    }
     send(mouse, &[frame], allow_write)?;
 
     if save {
@@ -547,4 +627,62 @@ fn summarize_capture(file: &PathBuf, show_diff: bool) -> Result<()> {
 fn hex_or_dash(b: Option<u8>) -> String {
     b.map(|b| format!("{b:02x}"))
         .unwrap_or_else(|| "--".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use inzone_transport::fake::FakeState;
+
+    use super::*;
+
+    /// A mouse whose second profile has its left button switched off.
+    fn no_click_in_profile_2() -> Mouse<FakeMouse> {
+        let mut state = FakeState::new(Link::Wired);
+        state.profiles[1].button_modes[0] = 0x00;
+        FakeMouse::mouse_with(state).allow_writes()
+    }
+
+    fn run(mouse: &dyn Device, what: SetWhat, save: bool, no_left_click: bool) -> Result<()> {
+        let permit = Permit {
+            write: true,
+            no_left_click,
+        };
+        set(mouse, Some(ProfileSlot::new(2)?), &what, save, permit)
+    }
+
+    fn button(button: &str, action: &str) -> SetWhat {
+        SetWhat::Button {
+            button: button.into(),
+            action: action.into(),
+        }
+    }
+
+    #[test]
+    fn switching_to_a_profile_without_left_click_needs_the_flag() {
+        let mouse = no_click_in_profile_2();
+        let switch = SetWhat::ActiveProfile { profile: 2 };
+        let err = run(&mouse, switch.clone(), false, false).unwrap_err();
+        assert!(err.to_string().contains("profile 2"), "{err}");
+        assert_eq!(resolve_profile(&mouse, None).unwrap().get(), 1);
+
+        run(&mouse, switch, false, true).unwrap();
+        assert_eq!(resolve_profile(&mouse, None).unwrap().get(), 2);
+    }
+
+    #[test]
+    fn saving_a_profile_without_left_click_needs_the_flag() {
+        let mouse = no_click_in_profile_2();
+        let dpi = SetWhat::Dpi { value: 800 };
+        assert!(run(&mouse, dpi.clone(), true, false).is_err());
+        // Without the save, the DPI does not touch the buttons.
+        run(&mouse, dpi, false, false).unwrap();
+    }
+
+    #[test]
+    fn the_way_back_needs_no_flag() {
+        let mouse = no_click_in_profile_2();
+        assert!(run(&mouse, button("side1", "off"), false, false).is_err());
+        run(&mouse, button("left", "default"), true, false).unwrap();
+        run(&mouse, button("side1", "off"), true, false).unwrap();
+    }
 }

@@ -3,6 +3,7 @@
 
 use inzone_core::frame::Frame;
 use inzone_core::ids::Link;
+use inzone_core::left_click;
 use inzone_core::read::{
     BatteryLevel, ButtonMode, DeviceInfo, KeyAction, Led, ProfileFunction, BUTTONS,
 };
@@ -66,6 +67,10 @@ impl ProfileSettings {
             ButtonMode::Off => ButtonChoice::Off,
             ButtonMode::Remapped => ButtonChoice::Remap(self.targets[index]),
         }
+    }
+
+    pub fn has_left_click(&self) -> bool {
+        left_click::has_left_click(&self.modes, &self.targets)
     }
 
     pub fn set_button(&mut self, index: usize, choice: ButtonChoice) {
