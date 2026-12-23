@@ -26,12 +26,12 @@ use gpui_kit::{
 use inzone_core::ids::Link;
 use inzone_core::left_click;
 use inzone_core::profile::{ButtonChoice, ProfileSettings};
-use inzone_core::read::{KeyAction, Led, Model, BUTTONS};
+use inzone_core::read::{BatteryLevel, KeyAction, Led, Model, Notification, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, DPI_STEP, MAX_DPI, MIN_DPI};
 use inzone_core::write::{self, MAX_PROFILE_NAME_CHARS};
 use inzone_transport::AnyMouse;
 
-use crate::device::{self, DeviceHandle, Outcome};
+use crate::device::{self, DeviceEvent, DeviceHandle, Outcome};
 use crate::keys;
 use crate::model::{self, ActionKind, Snapshot, BUTTON_LABELS};
 use crate::picture::{self, Look, MouseAngle, StageLayout};
@@ -118,6 +118,7 @@ pub struct SettingsView {
     save_after_apply: bool,
     busy: bool,
     error: Option<String>,
+    battery_notice: Option<String>,
     last_outcome: Option<Outcome>,
     /// The button the action panel is about.
     button: usize,
@@ -153,6 +154,7 @@ pub struct SettingsView {
     copied_preview: bool,
     syncing_controls: bool,
     _subscriptions: Vec<Subscription>,
+    _events_task: Option<Task<()>>,
     _job: Option<Task<()>>,
 }
 
@@ -297,6 +299,7 @@ impl SettingsView {
             save_after_apply: true,
             busy: false,
             error: None,
+            battery_notice: None,
             last_outcome: None,
             // Side 2: the main buttons are the ones people rarely remap.
             button: 4,
@@ -326,10 +329,84 @@ impl SettingsView {
             copied_preview: false,
             syncing_controls: false,
             _subscriptions: subscriptions,
+            _events_task: None,
             _job: None,
         };
+        if let Some(rx) = view.device.take_events() {
+            view._events_task = Some(cx.spawn_in(window, async move |this, cx| loop {
+                let mut batch = Vec::new();
+                while let Ok(ev) = rx.try_recv() {
+                    batch.push(ev);
+                }
+                if !batch.is_empty() {
+                    let alive = this
+                        .update_in(cx, |view, window, cx| {
+                            for ev in batch {
+                                view.handle_event(ev, window, cx);
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                if this.upgrade().is_none() {
+                    break;
+                }
+            }));
+        }
         view.load(None, window, cx);
         view
+    }
+
+    pub fn handle_event(
+        &mut self,
+        event: DeviceEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            DeviceEvent::Notification(notif) => {
+                let mut reconnect_slot = None;
+                if let Some(snap) = self.snapshot.as_mut() {
+                    match notif {
+                        Notification::ActiveProfile(slot) => {
+                            snap.info.current_profile = slot.get();
+                        }
+                        Notification::WirelessConnected(connected) => {
+                            let was_disconnected = snap.wireless_connected == Some(false);
+                            snap.wireless_connected = Some(connected);
+                            if was_disconnected && connected {
+                                reconnect_slot = Some(snap.slot);
+                            }
+                        }
+                        Notification::Charging(charging) => {
+                            if let Some(power) = snap.power.as_mut() {
+                                power.charging = charging;
+                            }
+                        }
+                        Notification::Battery(level) => {
+                            if let Some(power) = snap.power.as_mut() {
+                                power.level = level;
+                            }
+                            self.battery_notice = (level == BatteryLevel::Low)
+                                .then(|| "Battery is low (about 20%).".to_owned());
+                        }
+                    }
+                }
+                if let Some(slot) = reconnect_slot {
+                    self.load(Some(slot), window, cx);
+                }
+                cx.notify();
+            }
+            DeviceEvent::Disconnected => {
+                self.error = Some("Mouse disconnected. Reconnect and press Reload.".to_owned());
+                cx.notify();
+            }
+        }
     }
 
     fn settings(&self) -> Option<ProfileSettings> {
@@ -2392,6 +2469,9 @@ impl SettingsView {
         if let Some(err) = &self.error {
             return Some(line(err.clone(), c.warning, true));
         }
+        if let Some(notice) = &self.battery_notice {
+            return Some(line(notice.clone(), c.pending_text, true));
+        }
         match &self.last_outcome {
             Some(Outcome::Preview { frames, then_save }) => {
                 let save = if *then_save {
@@ -3395,6 +3475,45 @@ mod tests {
             assert!(!p.enabled);
             assert!(!v.dirty());
         });
+    }
+
+    #[gpui_kit::test]
+    fn live_notifications_update_status_without_losing_edits(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        click(cx, window, "increment");
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.handle_event(
+                    DeviceEvent::Notification(Notification::Battery(BatteryLevel::Low)),
+                    window,
+                    cx,
+                );
+                v.handle_event(
+                    DeviceEvent::Notification(Notification::Charging(true)),
+                    window,
+                    cx,
+                );
+                v.handle_event(
+                    DeviceEvent::Notification(Notification::ActiveProfile(
+                        ProfileSlot::new(3).unwrap(),
+                    )),
+                    window,
+                    cx,
+                );
+                let snap = v.snapshot.as_ref().unwrap();
+                assert_eq!(snap.power.unwrap().level, BatteryLevel::Low);
+                assert!(snap.power.unwrap().charging);
+                assert_eq!(snap.info.current_profile, 3);
+                assert!(v.battery_notice.is_some());
+                assert_eq!(v.draft().unwrap().function.dpi.get(), 850);
+                assert!(v.dirty());
+
+                v.handle_event(DeviceEvent::Disconnected, window, cx);
+                assert!(v.error.as_deref().unwrap().contains("disconnected"));
+                assert_eq!(v.draft().unwrap().function.dpi.get(), 850);
+            });
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

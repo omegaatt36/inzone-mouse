@@ -6,7 +6,8 @@
 
 use thiserror::Error;
 
-use crate::settings::{Dpi, LiftOff, PollingRate, SettingError, PROFILE_COUNT};
+use crate::frame::{Frame, NotifyIndex};
+use crate::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, SettingError, PROFILE_COUNT};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DecodeError {
@@ -305,6 +306,38 @@ pub fn profile_name_len(data: &[u8]) -> Result<u8, DecodeError> {
     Ok(data[0])
 }
 
+/// Unsolicited `0x99` notification sent by the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notification {
+    ActiveProfile(ProfileSlot),
+    WirelessConnected(bool),
+    Charging(bool),
+    Battery(BatteryLevel),
+}
+
+/// Decodes an unsolicited `0x99` notification frame. Returns `Ok(None)` for
+/// non-notification frames or undocumented notification indices.
+pub fn notification(frame: &Frame) -> Result<Option<Notification>, DecodeError> {
+    if !frame.is_notification() {
+        return Ok(None);
+    }
+    let Some(kind) = NotifyIndex::from_byte(frame.index) else {
+        return Ok(None);
+    };
+    Ok(Some(match kind {
+        NotifyIndex::CurrentProfile => {
+            expect_len("active profile notification", &frame.data, 1)?;
+            Notification::ActiveProfile(ProfileSlot::new(u32::from(frame.data[0]))?)
+        }
+        NotifyIndex::WirelessStatus => {
+            expect_len("wireless status notification", &frame.data, 1)?;
+            Notification::WirelessConnected(frame.data[0] != 0)
+        }
+        NotifyIndex::ChargeStatus => Notification::Charging(charging(&frame.data)?),
+        NotifyIndex::Battery => Notification::Battery(battery(&frame.data)?),
+    }))
+}
+
 /// Decodes one profile name chunk. `data_len` counts characters, and each
 /// character takes a 4-byte slot holding its UTF-8 bytes padded with zeros.
 pub fn profile_name_chunk(data: &[u8]) -> Result<String, DecodeError> {
@@ -422,5 +455,45 @@ mod tests {
         d[4..7].copy_from_slice("日".as_bytes());
         d[8] = b'1';
         assert_eq!(profile_name_chunk(&d).unwrap(), "F日1");
+    }
+
+    #[test]
+    fn notifications_decode_and_ignore_unknown_indices() {
+        use crate::frame::{Command, Packet};
+        let notif = |index: u8, data: Vec<u8>| Frame {
+            command: Command::Notification as u8,
+            index,
+            packet: Packet(0),
+            data,
+        };
+        assert_eq!(
+            notification(&notif(0, vec![3])),
+            Ok(Some(Notification::ActiveProfile(
+                ProfileSlot::new(3).unwrap()
+            )))
+        );
+        assert_eq!(
+            notification(&notif(1, vec![1])),
+            Ok(Some(Notification::WirelessConnected(true)))
+        );
+        assert_eq!(
+            notification(&notif(1, vec![0])),
+            Ok(Some(Notification::WirelessConnected(false)))
+        );
+        assert_eq!(
+            notification(&notif(2, vec![1])),
+            Ok(Some(Notification::Charging(true)))
+        );
+        assert_eq!(
+            notification(&notif(3, vec![0])),
+            Ok(Some(Notification::Battery(BatteryLevel::Low)))
+        );
+        assert_eq!(notification(&notif(9, vec![])), Ok(None));
+        assert_eq!(
+            notification(&Frame::get(crate::frame::GetIndex::Battery, 0)),
+            Ok(None)
+        );
+        assert!(notification(&notif(0, vec![5])).is_err());
+        assert!(notification(&notif(3, vec![])).is_err());
     }
 }

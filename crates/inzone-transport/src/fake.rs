@@ -63,6 +63,8 @@ pub struct FakeState {
     /// Push a battery notification ahead of every answer, to exercise the
     /// code that has to skip unsolicited frames.
     pub noisy: bool,
+    /// Unsolicited notifications delivered when no reply is waiting.
+    pub queued_notifications: VecDeque<Frame>,
     /// Profiles that got the last part of a save, in order.
     pub saved: Vec<u8>,
     /// Multi-part profile name write currently in progress: (profile, expected chars, buffer).
@@ -103,6 +105,7 @@ impl FakeState {
             ],
             button_defaults: defaults,
             noisy: false,
+            queued_notifications: VecDeque::new(),
             saved: Vec::new(),
             pending_name: None,
             faults: VecDeque::new(),
@@ -155,6 +158,13 @@ impl FakeMouse {
 
     pub fn sent(&self) -> Vec<[u8; FRAME_LEN]> {
         self.sent.borrow().clone()
+    }
+
+    pub fn push_notification(&self, frame: Frame) {
+        self.state
+            .borrow_mut()
+            .queued_notifications
+            .push_back(frame);
     }
 
     fn check_plugged_in(&self) -> Result<(), PortError> {
@@ -457,6 +467,10 @@ impl Port for FakeMouse {
                 Ok(pending.pop_front().map(|(_, report)| report))
             }
             _ => {
+                drop(pending);
+                if let Some(notif) = self.state.borrow_mut().queued_notifications.pop_front() {
+                    return Ok(Some(notif.encode()?.to_vec()));
+                }
                 self.now.set(give_up);
                 Ok(None)
             }

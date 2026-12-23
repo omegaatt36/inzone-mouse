@@ -5,13 +5,14 @@
 //! thread never blocks on the 40 ms send gap, and the transport types do not
 //! have to be `Send` (the fake keeps its state in a `RefCell`).
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
 use inzone_core::frame::{Frame, GetIndex};
 use inzone_core::ids::Link;
-use inzone_core::read;
+use inzone_core::read::{self, Notification};
 use inzone_core::settings::ProfileSlot;
 use inzone_core::write;
 use inzone_hid::{Hid, OpenError};
@@ -73,11 +74,19 @@ impl Connection {
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
+/// Asynchronous updates emitted by the mouse while the worker thread is idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceEvent {
+    Notification(Notification),
+    Disconnected,
+}
+
 /// A handle to the worker. Cheap to clone; the worker stops when the last
 /// handle is dropped.
 #[derive(Clone)]
 pub struct DeviceHandle {
     jobs: mpsc::Sender<Job>,
+    events: Arc<Mutex<Option<mpsc::Receiver<DeviceEvent>>>>,
     writes_allowed: bool,
 }
 
@@ -90,6 +99,7 @@ impl DeviceHandle {
 
     fn spawn_with(open: Opener, allow_writes: bool) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
+        let (events_tx, events_rx) = mpsc::channel::<DeviceEvent>();
         thread::Builder::new()
             .name("inzone-device".into())
             .spawn(move || {
@@ -98,15 +108,38 @@ impl DeviceHandle {
                     allow_writes,
                     mouse: None,
                 };
-                for job in inbox {
-                    job(&mut connection);
+                loop {
+                    match inbox.recv_timeout(Duration::from_millis(150)) {
+                        Ok(job) => job(&mut connection),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(mouse) = connection.mouse.take() {
+                                if let Ok(Some(notif)) =
+                                    mouse.poll_notification(Duration::from_millis(20))
+                                {
+                                    let _ = events_tx.send(DeviceEvent::Notification(notif));
+                                }
+                                if mouse.port_failed() {
+                                    let _ = events_tx.send(DeviceEvent::Disconnected);
+                                } else {
+                                    connection.mouse = Some(mouse);
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             })
             .expect("spawn device thread");
         Self {
             jobs,
+            events: Arc::new(Mutex::new(Some(events_rx))),
             writes_allowed: allow_writes,
         }
+    }
+
+    /// Takes the receiver for idle notifications emitted by the device thread.
+    pub fn take_events(&self) -> Option<mpsc::Receiver<DeviceEvent>> {
+        self.events.lock().ok()?.take()
     }
 
     pub fn writes_allowed(&self) -> bool {
@@ -434,5 +467,27 @@ mod tests {
         battery(&device).unwrap_err();
         battery(&device).unwrap();
         assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn idle_worker_delivers_queued_notifications() {
+        use inzone_core::frame::{Command, Packet};
+        let mut state = FakeState::new(Link::Dongle);
+        state.queued_notifications.push_back(Frame {
+            command: Command::Notification as u8,
+            index: 2,
+            packet: Packet(0),
+            data: vec![1],
+        });
+        let (device, _) = replugged(vec![Ok(state)], false);
+        let events = device.take_events().expect("events receiver");
+        battery(&device).unwrap();
+        let event = events
+            .recv_timeout(Duration::from_secs(1))
+            .expect("notification event");
+        assert_eq!(
+            event,
+            DeviceEvent::Notification(Notification::Charging(true))
+        );
     }
 }

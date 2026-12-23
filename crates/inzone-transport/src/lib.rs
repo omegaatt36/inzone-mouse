@@ -12,7 +12,8 @@
 pub mod fake;
 pub mod recording;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ use inzone_core::capture;
 use inzone_core::frame::{Frame, FrameError, GetIndex, RejectedField, FRAME_LEN};
 use inzone_core::ids::Link;
 use inzone_core::profile::ProfileSettings;
-use inzone_core::read::{self, ButtonMode, DecodeError, KeyAction};
+use inzone_core::read::{self, ButtonMode, DecodeError, KeyAction, Notification};
 use inzone_core::settings::ProfileSlot;
 use inzone_core::write::{self, EncodeError};
 use thiserror::Error;
@@ -134,6 +135,7 @@ pub struct Mouse<P> {
     send_gap: Duration,
     writes_allowed: bool,
     port_failed: Cell<bool>,
+    notifications: RefCell<VecDeque<Notification>>,
 }
 
 impl<P: Port> Mouse<P> {
@@ -145,6 +147,7 @@ impl<P: Port> Mouse<P> {
             send_gap: SEND_GAP,
             writes_allowed: false,
             port_failed: Cell::new(false),
+            notifications: RefCell::new(VecDeque::new()),
         }
     }
 
@@ -170,6 +173,7 @@ impl<P: Port> Mouse<P> {
             send_gap: self.send_gap,
             writes_allowed: self.writes_allowed,
             port_failed: self.port_failed,
+            notifications: self.notifications,
         }
     }
 
@@ -299,7 +303,11 @@ impl<P: Port> Mouse<P> {
                 continue;
             };
             if !frame.answers(request) {
-                if !frame.is_notification() {
+                if frame.is_notification() {
+                    if let Ok(Some(notif)) = read::notification(&frame) {
+                        self.notifications.borrow_mut().push_back(notif);
+                    }
+                } else {
                     ignored.add(&raw);
                 }
                 continue;
@@ -315,12 +323,45 @@ impl<P: Port> Mouse<P> {
         Ok(None)
     }
 
-    /// Throws away reports until none has come for `quiet`. A read error is
-    /// left for the next request to run into.
+    /// Returns the next buffered notification, or waits up to `timeout` for
+    /// one from the port.
+    pub fn poll_notification(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<Notification>, TransportError> {
+        if let Some(notif) = self.notifications.borrow_mut().pop_front() {
+            return Ok(Some(notif));
+        }
+        let raw = self.port.read(timeout).map_err(|err| {
+            self.port_failed.set(true);
+            TransportError::Read(err)
+        })?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let Ok(frame) = Frame::decode(&raw) else {
+            return Ok(None);
+        };
+        match read::notification(&frame) {
+            Ok(notif) => Ok(notif),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Throws away reports until none has come for `quiet`, preserving any
+    /// `0x99` notifications in the queue. A read error is left for the next
+    /// request to run into.
     fn discard_until_quiet_for(&self, quiet: Duration) {
         for _ in 0..MAX_DISCARDED {
-            if !matches!(self.port.read(quiet), Ok(Some(_))) {
+            let Ok(Some(raw)) = self.port.read(quiet) else {
                 return;
+            };
+            if let Ok(frame) = Frame::decode(&raw) {
+                if frame.is_notification() {
+                    if let Ok(Some(notif)) = read::notification(&frame) {
+                        self.notifications.borrow_mut().push_back(notif);
+                    }
+                }
             }
         }
     }
@@ -664,5 +705,42 @@ mod tests {
             read::profile_enable(&mouse.get(GetIndex::ProfileEnable, 0).unwrap()).unwrap(),
             flags
         );
+    }
+
+    #[test]
+    fn notifications_are_captured_during_requests_and_when_idle() {
+        use inzone_core::frame::{Command, Packet};
+        use inzone_core::settings::ProfileSlot;
+
+        let mut state = FakeState::new(Link::Dongle);
+        state.noisy = true;
+        state.battery = 1;
+        state.queued_notifications.push_back(Frame {
+            command: Command::Notification as u8,
+            index: 0,
+            packet: Packet(0),
+            data: vec![3],
+        });
+        let mouse = FakeMouse::mouse_with(state);
+        mouse.get(GetIndex::ProfileFunction, 1).unwrap();
+        mouse.port().push_notification(Frame {
+            command: Command::Notification as u8,
+            index: 2,
+            packet: Packet(0),
+            data: vec![1],
+        });
+        assert_eq!(
+            mouse.poll_notification(Duration::ZERO).unwrap(),
+            Some(Notification::ActiveProfile(ProfileSlot::new(3).unwrap()))
+        );
+        assert_eq!(
+            mouse.poll_notification(Duration::ZERO).unwrap(),
+            Some(Notification::Battery(read::BatteryLevel::Moderate))
+        );
+        assert_eq!(
+            mouse.poll_notification(Duration::ZERO).unwrap(),
+            Some(Notification::Charging(true))
+        );
+        assert_eq!(mouse.poll_notification(Duration::ZERO).unwrap(), None);
     }
 }
