@@ -48,35 +48,37 @@ fn main() {
     };
     let device = DeviceHandle::spawn(source, args.allow_write);
 
-    gpui_kit::application().run(move |cx: &mut App| {
-        gpui_kit::init(cx);
-        let bounds = Bounds::centered(None, size(px(1200.), px(820.)), cx);
-        let opened = gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(720.), px(520.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("INZONE Mouse-A".into()),
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            let bounds = Bounds::centered(None, size(px(1200.), px(820.)), cx);
+            let opened = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(720.), px(520.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("INZONE Mouse-A".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            cx,
-            move |window, cx| {
-                theme::init(args.theme, window, cx);
-                cx.new(|cx| SettingsView::new(device, label.into(), window, cx))
-            },
-        );
-        // GPUI only logs a failed window through `log`, which nothing here
-        // prints; without this a missing GPU driver looks like a hang.
-        cx.spawn(async move |cx| {
-            if let Err(err) = opened.await {
-                eprintln!("inzone-gui: cannot open a window: {err:#}");
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-        cx.activate(true);
-    });
+                },
+                cx,
+                move |window, cx| {
+                    theme::init(args.theme, window, cx);
+                    cx.new(|cx| SettingsView::new(device, label.into(), window, cx))
+                },
+            );
+            // GPUI only logs a failed window through `log`, which nothing here
+            // prints; without this a missing GPU driver looks like a hang.
+            cx.spawn(async move |cx| {
+                if let Err(err) = opened.await {
+                    eprintln!("inzone-gui: cannot open a window: {err:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            cx.activate(true);
+        });
 }
