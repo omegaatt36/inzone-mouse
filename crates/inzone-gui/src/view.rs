@@ -24,7 +24,7 @@ use crate::device::{self, DeviceHandle, Outcome};
 use crate::keys;
 use crate::model::{self, ActionKind, ButtonChoice, ProfileSettings, Snapshot, BUTTON_LABELS};
 use crate::picture::{self, Look, StageLayout};
-use crate::theme;
+use crate::theme::{self, Roles};
 
 const DPI_PRESETS: [u32; 6] = [400, 800, 1600, 3200, 6400, 12_800];
 const LIFT_OFFS: [(LiftOff, &str); 3] = [
@@ -45,6 +45,14 @@ const LED_PRESETS: [(u32, &str); 7] = [
 /// The smallest window that gets the picture with labels around it.
 const WIDE: (f32, f32) = (1120., 640.);
 const CONTROL_HEIGHT: f32 = 32.;
+
+/// The colours of one button's entry in the picture or the list.
+struct Entry {
+    fill: Hsla,
+    border: Hsla,
+    text: Hsla,
+    label: Hsla,
+}
 
 /// The user's unapplied changes to one profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +448,7 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = *theme::roles(cx);
         let viewport = window.viewport_size();
         let wide = viewport.width >= px(WIDE.0) && viewport.height >= px(WIDE.1);
         let root = div()
@@ -448,13 +457,13 @@ impl Render for SettingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x0f1215))
-            .text_color(theme::text())
+            .bg(c.background)
+            .text_color(c.text)
             .text_sm();
 
         let (Some(snap), draft) = (self.snapshot.clone(), self.draft()) else {
             return if self.busy {
-                root.child(message("Reading the mouse…", None, None))
+                root.child(message("Reading the mouse…", None, None, &c))
             } else {
                 root.child(self.render_unreachable(cx))
             };
@@ -476,7 +485,7 @@ impl Render for SettingsView {
                         "Press Reload to try again.",
                     )
                 };
-                message(title, Some(detail.into()), None).into_any_element()
+                message(title, Some(detail.into()), None, &c).into_any_element()
             }
         };
         root.child(self.render_header(&snap, wide, cx))
@@ -488,6 +497,7 @@ impl Render for SettingsView {
 
 impl SettingsView {
     fn render_unreachable(&self, cx: &Context<Self>) -> Div {
+        let c = theme::roles(cx);
         let retry = Button::new("retry")
             .primary()
             .label("Try again")
@@ -497,10 +507,12 @@ impl SettingsView {
             "Cannot read a mouse",
             Some(format!("{error}\nTo look around without one, start with --fake wired.").into()),
             Some(retry.into_any_element()),
+            c,
         )
     }
 
     fn render_header(&self, snap: &Snapshot, wide: bool, cx: &Context<Self>) -> Div {
+        let c = theme::roles(cx);
         let link = match snap.link {
             Some(Link::Wired) => "cable",
             Some(Link::Dongle) => "dongle",
@@ -529,9 +541,12 @@ impl SettingsView {
                     .child("INZONE Mouse-A"),
             )
             .child(
-                hint(facts.into_iter().flatten().collect::<Vec<_>>().join(" · "))
-                    .whitespace_nowrap()
-                    .text_ellipsis(),
+                hint(
+                    facts.into_iter().flatten().collect::<Vec<_>>().join(" · "),
+                    c,
+                )
+                .whitespace_nowrap()
+                .text_ellipsis(),
             );
         let reload = Button::new("reload")
             .label("Reload")
@@ -541,7 +556,7 @@ impl SettingsView {
                 this.load(slot, window, cx)
             }));
         let profiles = self.render_profiles(snap, cx);
-        let bar = div().flex_none().border_b_1().border_color(theme::line());
+        let bar = div().flex_none().border_b_1().border_color(c.line);
         if wide {
             bar.h(px(64.))
                 .px_6()
@@ -570,6 +585,7 @@ impl SettingsView {
     }
 
     fn render_profiles(&self, snap: &Snapshot, cx: &Context<Self>) -> Div {
+        let c = theme::roles(cx);
         let active = snap.info.current_profile;
         let shown = snap.slot;
         let tabs = snap.profiles.iter().enumerate().map(|(i, p)| {
@@ -596,17 +612,14 @@ impl SettingsView {
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .when(selected, |b| {
-                    b.bg(theme::accent_bg())
-                        .border_color(theme::accent())
-                        .text_color(theme::accent_text())
+                    b.bg(c.accent_fill)
+                        .border_color(c.accent)
+                        .text_color(c.accent_text)
                 })
                 .when(n == active, |b| {
-                    b.child(
-                        Tag::custom(theme::accent_bg(), theme::accent_text(), theme::accent())
-                            .child("In use"),
-                    )
+                    b.child(Tag::custom(c.accent_fill, c.accent_text, c.accent).child("In use"))
                 })
-                .when(self.edits[i].is_some(), |b| b.child(pending_dot()))
+                .when(self.edits[i].is_some(), |b| b.child(pending_dot(c)))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_profile(slot, window, cx)),
                 )
@@ -639,6 +652,7 @@ impl SettingsView {
         viewport: Size<Pixels>,
         cx: &Context<Self>,
     ) -> Div {
+        let c = theme::roles(cx);
         let side = if viewport.width < px(1360.) {
             460.
         } else {
@@ -664,15 +678,15 @@ impl SettingsView {
                     .flex_none()
                     .overflow_y_scroll()
                     .border_l_1()
-                    .border_color(theme::line())
-                    .bg(theme::panel())
+                    .border_color(c.line)
+                    .bg(c.panel)
                     .child(self.render_sensor(snap, draft, false, cx).p_6().gap_5())
                     .child(
                         self.render_led(draft, false, cx)
                             .p_6()
                             .gap_5()
                             .border_t_1()
-                            .border_color(theme::line()),
+                            .border_color(c.line),
                     ),
             )
     }
@@ -683,15 +697,16 @@ impl SettingsView {
         draft: &ProfileSettings,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let c = theme::roles(cx);
         const SCALE: f32 = 0.6;
         let rows = (0..BUTTONS.len()).map(|i| {
-            let colors = self.button_colors(i, draft);
+            let colors = self.button_colors(i, draft, c);
             Button::new(("button", i))
                 .h(px(46.))
                 .w_full()
                 .px_3()
-                .bg(colors.0)
-                .border_color(colors.1)
+                .bg(colors.fill)
+                .border_color(colors.border)
                 .selected(self.button == i)
                 .toggled(self.button == i)
                 .child(
@@ -700,16 +715,16 @@ impl SettingsView {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(badge(i))
+                        .child(badge(i, c))
                         .child(
                             div()
                                 .flex_1()
-                                .text_color(theme::muted())
+                                .text_color(colors.label)
                                 .child(BUTTON_LABELS[i]),
                         )
                         .child(
                             div()
-                                .text_color(colors.2)
+                                .text_color(colors.text)
                                 .child(model::describe(draft.button(i))),
                         ),
                 )
@@ -723,7 +738,7 @@ impl SettingsView {
             (0., 316.),
             (0., 252.),
         ];
-        let look = self.look(draft);
+        let look = self.look(draft, c);
         let picture = div()
             .relative()
             .flex_none()
@@ -740,7 +755,7 @@ impl SettingsView {
                 .size_full(),
             )
             .children(BADGES.into_iter().enumerate().map(|(i, (x, y))| {
-                badge(i)
+                badge(i, c)
                     .absolute()
                     .left(px(x * SCALE - 10.))
                     .top(px(y * SCALE - 10.))
@@ -768,7 +783,7 @@ impl SettingsView {
                     .py_4()
                     .gap_3()
                     .border_t_1()
-                    .border_color(theme::line()),
+                    .border_color(c.line),
             )
             .child(
                 self.render_led(draft, true, cx)
@@ -776,24 +791,39 @@ impl SettingsView {
                     .py_4()
                     .gap_3()
                     .border_t_1()
-                    .border_color(theme::line()),
+                    .border_color(c.line),
             )
     }
 
-    /// Background, border and text of a button's entry.
-    fn button_colors(&self, i: usize, draft: &ProfileSettings) -> (Hsla, Hsla, Hsla) {
+    /// The colours of a button's entry.
+    fn button_colors(&self, i: usize, draft: &ProfileSettings, c: &Roles) -> Entry {
         let selected = self.button == i;
         if self.button_pending(i, draft) {
             let border = if selected {
-                theme::pending()
+                c.pending
             } else {
-                theme::pending().opacity(0.5)
+                c.pending.opacity(0.5)
             };
-            (theme::pending_bg(), border, theme::pending_text())
+            Entry {
+                fill: c.pending_fill,
+                border,
+                text: c.pending_text,
+                label: c.muted_on_fill,
+            }
         } else if selected {
-            (theme::accent_bg(), theme::accent(), theme::accent_text())
+            Entry {
+                fill: c.accent_fill,
+                border: c.accent,
+                text: c.accent_text,
+                label: c.muted_on_fill,
+            }
         } else {
-            (theme::panel(), theme::line(), theme::text())
+            Entry {
+                fill: c.panel,
+                border: c.line,
+                text: c.text,
+                label: c.muted,
+            }
         }
     }
 
@@ -802,7 +832,7 @@ impl SettingsView {
             .is_some_and(|s| s.button(i) != draft.button(i))
     }
 
-    fn look(&self, draft: &ProfileSettings) -> Look {
+    fn look(&self, draft: &ProfileSettings, c: &Roles) -> Look {
         let led = draft.function.led;
         let color: Hsla = rgb(led_rgb(&led)).into();
         let mut pending = [false; 5];
@@ -813,8 +843,9 @@ impl SettingsView {
             selected: self.button,
             hovered: self.hovered,
             pending,
-            // A dim LED still has to be seen on the dark picture.
+            // A dim LED still has to be seen on the picture.
             led: color.opacity(0.25 + 0.75 * f32::from(led.brightness) / 100.),
+            colors: *c,
         }
     }
 
@@ -860,17 +891,18 @@ impl SettingsView {
         side: f32,
         cx: &Context<Self>,
     ) -> Div {
+        let c = theme::roles(cx);
         // The real size is only known once the frame is laid out; the first
         // frame uses a guess.
         let guess = size(viewport.width - px(side), viewport.height - px(260.));
         let layout = StageLayout::new(self.stage.unwrap_or(guess));
-        let look = self.look(draft);
+        let look = self.look(draft, c);
         let view = cx.weak_entity();
         let known = self.stage;
         let base = self.settings();
         let labels = (0..BUTTONS.len()).map(|i| {
             let (x, y) = layout.callouts[i];
-            let colors = self.button_colors(i, draft);
+            let colors = self.button_colors(i, draft, c);
             let was = base
                 .filter(|s| s.button(i) != draft.button(i))
                 .map(|s| format!("was {}", model::describe(s.button(i))));
@@ -881,8 +913,8 @@ impl SettingsView {
                 .w(px(layout.callout_width))
                 .h(px(picture::CALLOUT_HEIGHT))
                 .px_3()
-                .bg(colors.0)
-                .border_color(colors.1)
+                .bg(colors.fill)
+                .border_color(colors.border)
                 .selected(self.button == i)
                 .toggled(self.button == i)
                 .child(
@@ -897,20 +929,20 @@ impl SettingsView {
                                 .justify_between()
                                 .gap_2()
                                 .text_xs()
-                                .text_color(theme::muted())
+                                .text_color(colors.label)
                                 .child(BUTTON_LABELS[i])
                                 .children(was.map(|was| {
                                     div()
                                         .min_w_0()
                                         .text_ellipsis()
-                                        .text_color(theme::pending_text())
+                                        .text_color(c.pending_text)
                                         .child(was)
                                 })),
                         )
                         .child(
                             div()
                                 .text_ellipsis()
-                                .text_color(colors.2)
+                                .text_color(colors.text)
                                 .child(model::describe(draft.button(i))),
                         ),
                 )
@@ -947,6 +979,7 @@ impl SettingsView {
 
     /// What the selected button does, and the other things it could do.
     fn render_action(&self, draft: &ProfileSettings, narrow: bool, cx: &Context<Self>) -> Div {
+        let c = theme::roles(cx);
         let button = self.button;
         let current = draft.button(button);
         let pending = self.button_pending(button, draft);
@@ -960,9 +993,9 @@ impl SettingsView {
         );
         let options: AnyElement = match self.kind {
             ActionKind::Default => {
-                hint("Works the way the mouse came from the factory.").into_any_element()
+                hint("Works the way the mouse came from the factory.", c).into_any_element()
             }
-            ActionKind::Off => hint("Pressing it does nothing.").into_any_element(),
+            ActionKind::Off => hint("Pressing it does nothing.", c).into_any_element(),
             ActionKind::Mouse | ActionKind::Media => div()
                 .flex()
                 .flex_wrap()
@@ -979,7 +1012,7 @@ impl SettingsView {
                                 .selected(on)
                                 .toggled(on)
                                 .when(on, |b| {
-                                    let (bg, border, text) = picked(pending);
+                                    let (bg, border, text) = picked(pending, c);
                                     b.bg(bg).border_color(border).text_color(text)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -999,8 +1032,8 @@ impl SettingsView {
             .flex_col()
             .gap_3()
             .border_t_1()
-            .border_color(theme::line())
-            .bg(theme::panel())
+            .border_color(c.line)
+            .bg(c.panel)
             .child(
                 div()
                     .flex()
@@ -1019,6 +1052,7 @@ impl SettingsView {
     }
 
     fn render_shortcut(&self, current: ButtonChoice, cx: &Context<Self>) -> Div {
+        let c = theme::roles(cx);
         let row = div().flex().items_center().gap_3();
         if self.recorder.is_some() {
             return row
@@ -1030,7 +1064,7 @@ impl SettingsView {
                         .items_center()
                         .rounded_md()
                         .border_1()
-                        .border_color(theme::accent())
+                        .border_color(c.accent)
                         .child(match &self.record_error {
                             Some(err) => err.clone(),
                             None => "Press the keys you want, Esc included".to_owned(),
@@ -1083,6 +1117,7 @@ impl SettingsView {
         narrow: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let c = theme::roles(cx);
         let f = draft.function;
         let dpi = u32::from(f.dpi.get());
         let step = u32::from(DPI_STEP);
@@ -1111,7 +1146,7 @@ impl SettingsView {
                     .text_center()
                     .map(|d| if narrow { d.text_xl() } else { d.text_3xl() })
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .when(dpi_changed, |d| d.text_color(theme::pending_text()))
+                    .when(dpi_changed, |d| d.text_color(c.pending_text))
                     .child(dpi.to_string()),
             )
             .child(
@@ -1148,7 +1183,7 @@ impl SettingsView {
             },
             cx,
         );
-        let rate_note = wired.then(|| hint("* Sony lists 1000 Hz as the maximum on the cable."));
+        let rate_note = wired.then(|| hint("* Sony lists 1000 Hz as the maximum on the cable.", c));
 
         let lift = div()
             .w(px(if narrow { 260. } else { 220. }))
@@ -1185,6 +1220,7 @@ impl SettingsView {
                     "DPI",
                     dpi_changed,
                     narrow,
+                    c,
                     div()
                         .flex_1()
                         .flex()
@@ -1197,6 +1233,7 @@ impl SettingsView {
                     "Polling rate",
                     rate_changed,
                     narrow,
+                    c,
                     div().flex_1().child(rates),
                 ))
                 .children(rate_note)
@@ -1207,7 +1244,7 @@ impl SettingsView {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(row("DPI", dpi_changed, narrow, stepper))
+                        .child(row("DPI", dpi_changed, narrow, c, stepper))
                         .child(presets),
                 )
                 .child(
@@ -1215,18 +1252,19 @@ impl SettingsView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(label("Polling rate", rate_changed))
+                        .child(label("Polling rate", rate_changed, c))
                         .child(rates)
                         .children(rate_note),
                 )
         };
         content
-            .child(row("Lift-off", lift_changed, narrow, lift))
-            .child(row("Motion sync", motion_changed, narrow, motion))
-            .child(row("Angle snap", angle_changed, narrow, angle))
+            .child(row("Lift-off", lift_changed, narrow, c, lift))
+            .child(row("Motion sync", motion_changed, narrow, c, motion))
+            .child(row("Angle snap", angle_changed, narrow, c, angle))
     }
 
     fn render_led(&self, draft: &ProfileSettings, narrow: bool, cx: &Context<Self>) -> Div {
+        let c = theme::roles(cx);
         let led = draft.function.led;
         let current = led_rgb(&led);
         let swatches = LED_PRESETS
@@ -1244,11 +1282,7 @@ impl SettingsView {
                     .rounded(px(6.))
                     .bg(rgb(color))
                     .border_2()
-                    .border_color(if current == color {
-                        theme::accent()
-                    } else {
-                        theme::line()
-                    })
+                    .border_color(if current == color { c.accent } else { c.line })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.edit(cx, |d| {
                             d.function.led = Led {
@@ -1270,17 +1304,19 @@ impl SettingsView {
                 "Colour",
                 colour_changed,
                 narrow,
+                c,
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .children(swatches)
-                    .child(hint(format!("#{current:06x}"))),
+                    .child(hint(format!("#{current:06x}"), c)),
             ))
             .child(row(
                 "Brightness",
                 brightness_changed,
                 narrow,
+                c,
                 div()
                     .flex()
                     .items_center()
@@ -1301,7 +1337,7 @@ impl SettingsView {
     }
 
     /// One line on where things stand, most pressing first.
-    fn render_status(&self) -> Option<AnyElement> {
+    fn render_status(&self, c: &Roles) -> Option<AnyElement> {
         let line = |text: String, color: Hsla| {
             div()
                 .id("status")
@@ -1310,7 +1346,7 @@ impl SettingsView {
                 .into_any_element()
         };
         if let Some(err) = &self.error {
-            return Some(line(err.clone(), theme::warning()));
+            return Some(line(err.clone(), c.warning));
         }
         match &self.last_outcome {
             Some(Outcome::Preview { frames, then_save }) => {
@@ -1321,14 +1357,14 @@ impl SettingsView {
                 };
                 return Some(line(
                     format!("Not sent. Would send: {}{save}", frames.join(" | ")),
-                    theme::text(),
+                    c.text,
                 ));
             }
             Some(Outcome::Sent { frames, saved }) => {
                 let save = if *saved { ", profile saved" } else { "" };
                 return Some(line(
                     format!("Sent {frames} frame(s), all acknowledged{save}."),
-                    rgb(0x8fe0a8).into(),
+                    c.success,
                 ));
             }
             None => {}
@@ -1339,14 +1375,10 @@ impl SettingsView {
             [one] => div()
                 .flex()
                 .gap_2()
-                .child(div().text_color(theme::muted()).child(one.what))
+                .child(div().text_color(c.muted).child(one.what))
                 .child(one.from.clone())
-                .child(div().text_color(theme::muted()).child("→"))
-                .child(
-                    div()
-                        .text_color(theme::pending_text())
-                        .child(one.to.clone()),
-                ),
+                .child(div().text_color(c.muted).child("→"))
+                .child(div().text_color(c.pending_text).child(one.to.clone())),
             many => div()
                 .min_w_0()
                 .text_ellipsis()
@@ -1362,10 +1394,7 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(
-                    Tag::custom(theme::pending_bg(), theme::pending_text(), theme::pending())
-                        .child(count),
-                )
+                .child(Tag::custom(c.pending_fill, c.pending_text, c.pending).child(count))
                 .child(summary)
                 .into_any_element(),
         )
@@ -1378,6 +1407,7 @@ impl SettingsView {
         wide: bool,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
+        let c = theme::roles(cx);
         let slot = self.snapshot.as_ref()?.slot;
         if self.confirm.is_none() && self.draft()?.has_left_click() {
             return None;
@@ -1404,8 +1434,8 @@ impl SettingsView {
                 .child(
                     Button::new("confirm-send")
                         .label("Send anyway")
-                        .border_color(theme::warning())
-                        .text_color(theme::warning())
+                        .border_color(c.warning)
+                        .text_color(c.warning)
                         .on_click(cx.listener(|this, _, window, cx| this.go_on(window, cx))),
                 )
         });
@@ -1426,15 +1456,15 @@ impl SettingsView {
                 .justify_between()
                 .gap_6()
                 .border_t_1()
-                .border_color(theme::warning())
-                .bg(theme::warning_bg())
+                .border_color(c.warning)
+                .bg(c.warning_fill)
                 .child(
                     div()
                         .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_color(theme::warning()).child(title))
+                        .child(div().text_color(c.warning).child(title))
                         .child(div().text_xs().child(
                             "To undo it without a mouse, use Tab and Enter in this window, or run:",
                         ))
@@ -1451,12 +1481,16 @@ impl SettingsView {
     }
 
     fn render_footer(&self, wide: bool, cx: &Context<Self>) -> Div {
+        let c = theme::roles(cx);
         let writes = self.device.writes_allowed();
         let mode = if writes {
-            hint("Writes are on: Apply sends to the mouse. The bytes have not been checked on a real Mouse-A.")
-                .text_color(theme::pending_text())
+            hint("Writes are on: Apply sends to the mouse. The bytes have not been checked on a real Mouse-A.", c)
+                .text_color(c.pending_text)
         } else {
-            hint("Locked: nothing is sent. Start with --allow-write to send.")
+            hint(
+                "Locked: nothing is sent. Start with --allow-write to send.",
+                c,
+            )
         };
         let save = Switch::new("save-after")
             .checked(self.save_after_apply)
@@ -1488,14 +1522,14 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_1()
-            .children(self.render_status())
+            .children(self.render_status(c))
             .child(mode);
         let bar = div()
             .flex_none()
             .py_3()
             .flex()
             .border_t_1()
-            .border_color(theme::line());
+            .border_color(c.line);
         if wide {
             bar.min_h(px(72.))
                 .px_6()
@@ -1523,11 +1557,11 @@ fn led_rgb(led: &Led) -> u32 {
 
 /// Background, border and text of the value in use, or of one that is picked
 /// but not applied.
-fn picked(pending: bool) -> (Hsla, Hsla, Hsla) {
+fn picked(pending: bool, c: &Roles) -> (Hsla, Hsla, Hsla) {
     if pending {
-        (theme::pending_bg(), theme::pending(), theme::pending_text())
+        (c.pending_fill, c.pending, c.pending_text)
     } else {
-        (theme::accent_bg(), theme::accent(), theme::accent_text())
+        (c.accent_fill, c.accent, c.accent_text)
     }
 }
 
@@ -1540,14 +1574,15 @@ fn segmented<const N: usize>(
     on_pick: impl Fn(&mut SettingsView, usize, &mut Window, &mut Context<SettingsView>) + 'static,
     cx: &Context<SettingsView>,
 ) -> Div {
+    let c = theme::roles(cx);
     let on_pick = Rc::new(on_pick);
-    let (bg, border, text) = picked(pending);
+    let (bg, border, text) = picked(pending, c);
     div()
         .flex()
         .gap_0p5()
         .p_0p5()
         .rounded_lg()
-        .bg(theme::raised())
+        .bg(c.raised)
         .children(items.into_iter().enumerate().map(|(i, (label, on))| {
             let on_pick = on_pick.clone();
             Button::new((id, i))
@@ -1572,35 +1607,34 @@ fn heading(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn hint(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_xs()
-        .text_color(theme::muted())
-        .child(text.into())
+fn hint(text: impl Into<SharedString>, c: &Roles) -> Div {
+    div().text_xs().text_color(c.muted).child(text.into())
 }
 
-fn pending_dot() -> Div {
-    div()
-        .size(px(8.))
-        .flex_none()
-        .rounded_full()
-        .bg(theme::pending())
+fn pending_dot(c: &Roles) -> Div {
+    div().size(px(8.)).flex_none().rounded_full().bg(c.pending)
 }
 
-fn label(text: &'static str, changed: bool) -> Div {
+fn label(text: &'static str, changed: bool, c: &Roles) -> Div {
     div()
         .flex()
         .items_center()
         .gap_2()
-        .text_color(theme::muted())
+        .text_color(c.muted)
         .child(text)
-        .when(changed, |d| d.child(pending_dot()))
+        .when(changed, |d| d.child(pending_dot(c)))
 }
 
 /// A setting's name and its control: side by side in a narrow window, at the
 /// two ends of the column otherwise.
-fn row(text: &'static str, changed: bool, narrow: bool, control: impl IntoElement) -> Div {
-    let label = label(text, changed);
+fn row(
+    text: &'static str,
+    changed: bool,
+    narrow: bool,
+    c: &Roles,
+    control: impl IntoElement,
+) -> Div {
+    let label = label(text, changed, c);
     div()
         .flex()
         .items_center()
@@ -1616,7 +1650,7 @@ fn row(text: &'static str, changed: bool, narrow: bool, control: impl IntoElemen
 }
 
 /// The number that ties a button on the picture to its row in the list.
-fn badge(i: usize) -> Div {
+fn badge(i: usize, c: &Roles) -> Div {
     div()
         .size(px(20.))
         .flex_none()
@@ -1624,14 +1658,19 @@ fn badge(i: usize) -> Div {
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(rgb(0xb9c3ca))
-        .text_color(rgb(0x11161a))
+        .bg(c.badge)
+        .text_color(c.on_badge)
         .text_xs()
         .child((i + 1).to_string())
 }
 
 /// A message in place of the settings.
-fn message(title: &'static str, detail: Option<SharedString>, action: Option<AnyElement>) -> Div {
+fn message(
+    title: &'static str,
+    detail: Option<SharedString>,
+    action: Option<AnyElement>,
+    c: &Roles,
+) -> Div {
     div()
         .flex_1()
         .p_6()
@@ -1645,7 +1684,7 @@ fn message(title: &'static str, detail: Option<SharedString>, action: Option<Any
             div()
                 .max_w(px(560.))
                 .text_center()
-                .text_color(theme::muted())
+                .text_color(c.muted)
                 .child(d)
         }))
         .children(action)
@@ -1674,10 +1713,10 @@ mod tests {
         (width, height): (f32, f32),
     ) -> (WindowHandle<Root>, Entity<SettingsView>) {
         cx.update(gpui_kit::init);
-        cx.update(theme::apply);
         let device = DeviceHandle::spawn(Source::Fake(Link::Dongle), allow_writes);
         let mut content = None;
         let window = cx.open_window(gpui_kit::size(px(width), px(height)), |window, cx| {
+            theme::init(theme::Choice::System, window, cx);
             let view = cx.new(|cx| SettingsView::new(device, "Fake mouse".into(), window, cx));
             content = Some(view.clone());
             Root::new(view, window, cx)
@@ -2047,5 +2086,23 @@ mod tests {
         click(cx, window, ("kind", 2usize));
         click(cx, window, ("choice", 0usize));
         assert!(!shows(cx, window, "left-click-warning"));
+    }
+
+    #[gpui_kit::test]
+    fn an_open_window_takes_a_change_of_theme(cx: &mut TestAppContext) {
+        let (window, _) = open(cx, false);
+        let mut seen = Vec::new();
+        for choice in [theme::Choice::Light, theme::Choice::Dark] {
+            cx.update_window(window.into(), |_, window, cx| {
+                theme::init(choice, window, cx);
+                window.render_frame(cx);
+                let background = theme::roles(cx).background;
+                // The kit's own components switch along.
+                assert_eq!(cx.theme().background, background);
+                seen.push(background);
+            })
+            .unwrap();
+        }
+        assert!(seen[0].l > 0.9 && seen[1].l < 0.1, "{seen:?}");
     }
 }

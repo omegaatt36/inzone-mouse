@@ -5,9 +5,9 @@
 //! button is in front and where the LED sits are guesses until someone
 //! compares them with a real Mouse-A.
 
-use gpui_kit::{point, px, rgb, size, Bounds, Hsla, PathBuilder, Pixels, Point, Size, Window};
+use gpui_kit::{point, px, size, Bounds, Hsla, PathBuilder, Pixels, Point, Size, Window};
 
-use crate::theme;
+use crate::theme::Roles;
 
 pub const ART: (f32, f32) = (280., 480.);
 pub const CALLOUT_HEIGHT: f32 = 56.;
@@ -113,6 +113,7 @@ pub struct Look {
     /// Buttons with an edit that is not applied yet.
     pub pending: [bool; 5],
     pub led: Hsla,
+    pub colors: Roles,
 }
 
 fn trace(
@@ -152,26 +153,33 @@ fn shape(
 
 /// Draws the mouse with its top left corner at `origin`.
 pub fn paint_mouse(origin: Point<Pixels>, scale: f32, look: &Look, window: &mut Window) {
-    let edge: Hsla = rgb(0x55616a).into();
-    let body: Hsla = rgb(0x1c2227).into();
+    let c = &look.colors;
+    let (edge, body) = (c.outline, c.mouse_body);
     shape(BODY, origin, scale, body, edge, 1.4, window);
     // The wheel goes last, over the main buttons.
     for i in [LEFT, RIGHT, SIDE1, SIDE2, MIDDLE] {
         if i == MIDDLE {
             shape(WELL, origin, scale, body, body, 1., window);
         }
-        let idle: Hsla = rgb(if i == MIDDLE { 0x313a41 } else { 0x262d33 }).into();
-        let hover: Hsla = rgb(0x3a444c).into();
+        let idle = if i == MIDDLE {
+            c.mouse_wheel
+        } else {
+            c.mouse_button
+        };
         let (fill, stroke, width) = if look.selected == i {
             if look.pending[i] {
-                (theme::pending_bg(), theme::pending(), 2.)
+                (c.pending_fill, c.pending, 2.)
             } else {
-                (theme::accent_bg(), theme::accent(), 2.)
+                (c.accent_fill, c.accent, 2.)
             }
         } else {
-            let fill = if look.hovered == Some(i) { hover } else { idle };
+            let fill = if look.hovered == Some(i) {
+                c.mouse_button_hover
+            } else {
+                idle
+            };
             if look.pending[i] {
-                (fill, theme::pending(), 1.4)
+                (fill, c.pending, 1.4)
             } else {
                 (fill, edge, 1.4)
             }
@@ -179,6 +187,9 @@ pub fn paint_mouse(origin: Point<Pixels>, scale: f32, look: &Look, window: &mut 
         shape(SHAPES[i], origin, scale, fill, stroke, width, window);
     }
     let center = point(origin.x + px(LED.0 * scale), origin.y + px(LED.1 * scale));
+    // The ring keeps a white LED visible on a light mouse.
+    dot(center, 5. * scale + 1., edge, window);
+    dot(center, 5. * scale, body, window);
     dot(center, 5. * scale, look.led, window);
 }
 
@@ -262,11 +273,11 @@ impl StageLayout {
         paint_mouse(at(self.origin), self.scale, look, window);
         for i in 0..self.callouts.len() {
             let color = if look.pending[i] {
-                theme::pending()
+                look.colors.pending
             } else if look.selected == i {
-                theme::accent()
+                look.colors.accent
             } else {
-                rgb(0x7a8790).into()
+                look.colors.outline
             };
             let bends = self.line(i);
             let mut path = PathBuilder::stroke(px(1.4));

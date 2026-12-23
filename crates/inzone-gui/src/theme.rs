@@ -1,75 +1,343 @@
-//! The window's colours, put on top of GPUI Kit's dark theme.
+//! The window's colours: Flexoki by Steph Ango, light and dark.
 //!
-//! Blue marks the value in use, amber an edit that has not been applied. The
-//! two also differ in lightness, so they stay apart without colour vision. Red
-//! is for warnings and errors, which always come with words.
+//! <https://stephango.com/flexoki>, MIT licence, see `licenses/flexoki.txt`.
+//!
+//! Everything the window draws takes its colour from [`Roles`]; GPUI Kit's
+//! own theme is filled from the same roles, so its components match. The LED
+//! swatches are the exception, since they show the colours of the mouse.
+//!
+//! Three states must stay apart: blue is the value in use, yellow an edit
+//! that has not been applied, red a warning or an error. Each also comes with
+//! words or a mark, so colour is never the only sign.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{rgb, App, Hsla};
+use gpui_kit::{rgb, App, Global, Hsla, Window};
 
-pub fn panel() -> Hsla {
-    rgb(0x171b1f).into()
-}
-pub fn raised() -> Hsla {
-    rgb(0x20262b).into()
-}
-pub fn line() -> Hsla {
-    rgb(0x2c343b).into()
-}
-pub fn text() -> Hsla {
-    rgb(0xe8ecef).into()
-}
-pub fn muted() -> Hsla {
-    rgb(0x9ba6af).into()
-}
-pub fn accent() -> Hsla {
-    rgb(0x7cc4ff).into()
-}
-pub fn accent_bg() -> Hsla {
-    rgb(0x1b3547).into()
-}
-pub fn accent_text() -> Hsla {
-    rgb(0xc6e6ff).into()
-}
-pub fn pending() -> Hsla {
-    rgb(0xf5b648).into()
-}
-pub fn pending_bg() -> Hsla {
-    rgb(0x33270f).into()
-}
-pub fn pending_text() -> Hsla {
-    rgb(0xffd58a).into()
+/// The Flexoki values used below, by their names there.
+mod flexoki {
+    pub const PAPER: u32 = 0xfffcf0;
+    pub const BASE_50: u32 = 0xf2f0e5;
+    pub const BASE_100: u32 = 0xe6e4d9;
+    pub const BASE_150: u32 = 0xdad8ce;
+    pub const BASE_200: u32 = 0xcecdc3;
+    pub const BASE_300: u32 = 0xb7b5ac;
+    pub const BASE_500: u32 = 0x878580;
+    pub const BASE_600: u32 = 0x6f6e69;
+    pub const BASE_700: u32 = 0x575653;
+    pub const BASE_800: u32 = 0x403e3c;
+    pub const BASE_850: u32 = 0x343331;
+    pub const BASE_900: u32 = 0x282726;
+    pub const BASE_950: u32 = 0x1c1b1a;
+    pub const BLACK: u32 = 0x100f0f;
+
+    pub const RED_50: u32 = 0xffe1d5;
+    pub const RED_300: u32 = 0xe8705f;
+    pub const RED_600: u32 = 0xaf3029;
+    pub const RED_950: u32 = 0x261312;
+
+    pub const YELLOW_100: u32 = 0xf6e2a0;
+    pub const YELLOW_200: u32 = 0xeccb60;
+    pub const YELLOW_400: u32 = 0xd0a215;
+    pub const YELLOW_700: u32 = 0x8e6b01;
+    pub const YELLOW_800: u32 = 0x664d01;
+    pub const YELLOW_900: u32 = 0x3a2d04;
+
+    pub const GREEN_400: u32 = 0x879a39;
+    pub const GREEN_700: u32 = 0x536907;
+
+    pub const BLUE_100: u32 = 0xc6dde8;
+    pub const BLUE_200: u32 = 0x92bfdb;
+    pub const BLUE_300: u32 = 0x66a0c8;
+    pub const BLUE_400: u32 = 0x4385be;
+    pub const BLUE_500: u32 = 0x3171b2;
+    pub const BLUE_600: u32 = 0x205ea6;
+    pub const BLUE_700: u32 = 0x1a4f8c;
+    pub const BLUE_800: u32 = 0x163b66;
+    pub const BLUE_900: u32 = 0x12253b;
 }
 
-pub fn warning() -> Hsla {
-    rgb(0xff8f82).into()
-}
-pub fn warning_bg() -> Hsla {
-    rgb(0x3a1a17).into()
+/// What each colour is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Roles {
+    pub background: Hsla,
+    /// Areas set off from the background, such as the settings column.
+    pub panel: Hsla,
+    /// Controls, on either of the two above.
+    pub raised: Hsla,
+    pub raised_hover: Hsla,
+    pub raised_active: Hsla,
+    /// Hairlines between areas and around controls.
+    pub line: Hsla,
+    pub text: Hsla,
+    /// Labels and small print, on the background or a panel.
+    pub muted: Hsla,
+    /// The same on `accent_fill` and `pending_fill`.
+    pub muted_on_fill: Hsla,
+
+    /// The value in use.
+    pub accent: Hsla,
+    pub accent_fill: Hsla,
+    pub accent_text: Hsla,
+    /// The main button.
+    pub primary: Hsla,
+    pub primary_hover: Hsla,
+    pub primary_active: Hsla,
+    pub on_primary: Hsla,
+
+    /// An edit that has not been applied.
+    pub pending: Hsla,
+    pub pending_fill: Hsla,
+    pub pending_text: Hsla,
+
+    /// Warnings and errors.
+    pub warning: Hsla,
+    pub warning_fill: Hsla,
+
+    pub success: Hsla,
+
+    /// The outlines of the mouse picture and the lines to its labels.
+    pub outline: Hsla,
+    pub mouse_body: Hsla,
+    pub mouse_button: Hsla,
+    pub mouse_button_hover: Hsla,
+    pub mouse_wheel: Hsla,
+    pub badge: Hsla,
+    pub on_badge: Hsla,
 }
 
-pub fn apply(cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
-    let ink: Hsla = rgb(0x07202f).into();
+impl Global for Roles {}
+
+fn color(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+impl Roles {
+    fn light() -> Self {
+        use flexoki::*;
+        Self {
+            background: color(PAPER),
+            panel: color(BASE_50),
+            raised: color(BASE_100),
+            raised_hover: color(BASE_150),
+            raised_active: color(BASE_200),
+            line: color(BASE_200),
+            text: color(BLACK),
+            // Flexoki's own muted text, 600, is a little too light for small
+            // print on a panel.
+            muted: color(BASE_700),
+            muted_on_fill: color(BASE_700),
+            accent: color(BLUE_600),
+            accent_fill: color(BLUE_100),
+            accent_text: color(BLUE_800),
+            primary: color(BLUE_600),
+            primary_hover: color(BLUE_500),
+            primary_active: color(BLUE_700),
+            on_primary: color(PAPER),
+            pending: color(YELLOW_700),
+            pending_fill: color(YELLOW_100),
+            pending_text: color(YELLOW_800),
+            warning: color(RED_600),
+            warning_fill: color(RED_50),
+            success: color(GREEN_700),
+            outline: color(BASE_500),
+            mouse_body: color(BASE_100),
+            mouse_button: color(BASE_50),
+            mouse_button_hover: color(BASE_150),
+            mouse_wheel: color(BASE_200),
+            badge: color(BASE_700),
+            on_badge: color(PAPER),
+        }
+    }
+
+    fn dark() -> Self {
+        use flexoki::*;
+        Self {
+            background: color(BLACK),
+            panel: color(BASE_950),
+            raised: color(BASE_900),
+            raised_hover: color(BASE_850),
+            raised_active: color(BASE_800),
+            line: color(BASE_800),
+            text: color(BASE_200),
+            muted: color(BASE_500),
+            muted_on_fill: color(BASE_300),
+            accent: color(BLUE_400),
+            accent_fill: color(BLUE_900),
+            accent_text: color(BLUE_200),
+            primary: color(BLUE_400),
+            primary_hover: color(BLUE_300),
+            primary_active: color(BLUE_400),
+            on_primary: color(BLACK),
+            pending: color(YELLOW_400),
+            pending_fill: color(YELLOW_900),
+            pending_text: color(YELLOW_200),
+            warning: color(RED_300),
+            warning_fill: color(RED_950),
+            success: color(GREEN_400),
+            outline: color(BASE_600),
+            mouse_body: color(BASE_950),
+            mouse_button: color(BASE_900),
+            mouse_button_hover: color(BASE_850),
+            mouse_wheel: color(BASE_800),
+            badge: color(BASE_300),
+            on_badge: color(BLACK),
+        }
+    }
+}
+
+/// The colours in use. [`init`] has to have run.
+pub fn roles(cx: &App) -> &Roles {
+    cx.global::<Roles>()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Choice {
+    /// Follow the system's light or dark setting.
+    System,
+    Light,
+    Dark,
+}
+
+/// Sets the colours, and with [`Choice::System`] keeps them in step with the
+/// system for as long as `window` is open.
+pub fn init(choice: Choice, window: &mut Window, cx: &mut App) {
+    match choice {
+        Choice::Light => apply(ThemeMode::Light, cx),
+        Choice::Dark => apply(ThemeMode::Dark, cx),
+        Choice::System => {
+            apply(window.appearance().into(), cx);
+            window
+                .observe_window_appearance(|window, cx| apply(window.appearance().into(), cx))
+                .detach();
+        }
+    }
+}
+
+fn apply(mode: ThemeMode, cx: &mut App) {
+    let r = if mode.is_dark() {
+        Roles::dark()
+    } else {
+        Roles::light()
+    };
+    cx.set_global(r);
+    Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
         let c = &mut theme.colors;
-        c.background = rgb(0x0f1215).into();
-        c.foreground = text();
-        c.muted_foreground = muted();
-        c.border = line();
-        c.ring = accent();
-        c.button = raised();
-        c.button_foreground = text();
-        c.button_hover = rgb(0x2a3239).into();
-        c.button_active = rgb(0x323b43).into();
-        c.primary = accent();
-        c.primary_foreground = ink;
-        c.button_primary = accent();
-        c.button_primary_foreground = ink;
-        c.button_primary_hover = rgb(0x9bd2ff).into();
-        c.button_primary_active = rgb(0x63b3f3).into();
-        c.warning = pending();
-        c.slider_bar = accent();
-        c.slider_thumb = text();
+        c.background = r.background;
+        c.foreground = r.text;
+        c.muted = r.raised;
+        c.muted_foreground = r.muted;
+        c.border = r.line;
+        c.input = r.line;
+        c.ring = r.accent;
+        c.caret = r.text;
+        c.selection = r.accent_fill;
+        c.accent = r.raised_hover;
+        c.accent_foreground = r.text;
+        c.popover = r.panel;
+        c.popover_foreground = r.text;
+        c.group_box = r.panel;
+        c.title_bar = r.panel;
+        c.title_bar_border = r.line;
+
+        c.button = r.raised;
+        c.button_foreground = r.text;
+        c.button_hover = r.raised_hover;
+        c.button_active = r.raised_active;
+        c.secondary = r.raised;
+        c.secondary_foreground = r.text;
+        c.secondary_hover = r.raised_hover;
+        c.secondary_active = r.raised_active;
+        c.primary = r.primary;
+        c.primary_foreground = r.on_primary;
+        c.primary_hover = r.primary_hover;
+        c.primary_active = r.primary_active;
+        c.button_primary = r.primary;
+        c.button_primary_foreground = r.on_primary;
+        c.button_primary_hover = r.primary_hover;
+        c.button_primary_active = r.primary_active;
+
+        c.switch = r.outline;
+        c.switch_thumb = r.background;
+        c.slider_bar = r.accent;
+        c.slider_thumb = r.text;
+        c.scrollbar_thumb = r.outline;
+        c.scrollbar_thumb_hover = r.muted;
+
+        c.danger = r.warning;
+        c.warning = r.pending;
+        c.success = r.success;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::Rgba;
+
+    use super::*;
+
+    /// WCAG contrast ratio of two opaque colours.
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let luminance = |c: Hsla| {
+            let c: Rgba = c.into();
+            let linear = |v: f32| {
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_in_both_themes() {
+        for (theme, r) in [("light", Roles::light()), ("dark", Roles::dark())] {
+            let pairs = [
+                ("text on background", r.text, r.background),
+                ("text on panel", r.text, r.panel),
+                ("text on control", r.text, r.raised),
+                ("text on hovered control", r.text, r.raised_hover),
+                ("text on warning", r.text, r.warning_fill),
+                ("muted on background", r.muted, r.background),
+                ("muted on panel", r.muted, r.panel),
+                ("muted on accent", r.muted_on_fill, r.accent_fill),
+                ("muted on pending", r.muted_on_fill, r.pending_fill),
+                ("accent", r.accent_text, r.accent_fill),
+                ("pending", r.pending_text, r.pending_fill),
+                ("pending on background", r.pending_text, r.background),
+                ("pending on panel", r.pending_text, r.panel),
+                ("warning", r.warning, r.warning_fill),
+                ("warning on background", r.warning, r.background),
+                ("warning on control", r.warning, r.raised),
+                ("success", r.success, r.background),
+                ("primary", r.on_primary, r.primary),
+                ("primary, hovered", r.on_primary, r.primary_hover),
+                ("badge", r.on_badge, r.badge),
+            ];
+            for (what, text, on) in pairs {
+                let ratio = contrast(text, on);
+                assert!(ratio >= 4.5, "{theme}, {what}: {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn outlines_that_carry_a_state_stand_out() {
+        for (theme, r) in [("light", Roles::light()), ("dark", Roles::dark())] {
+            for (what, mark) in [
+                ("accent", r.accent),
+                ("pending", r.pending),
+                ("warning", r.warning),
+            ] {
+                for on in [r.background, r.panel, r.raised] {
+                    let ratio = contrast(mark, on);
+                    assert!(ratio >= 3., "{theme}, {what}: {ratio:.2}");
+                }
+            }
+        }
+    }
 }
