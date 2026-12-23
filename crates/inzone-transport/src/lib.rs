@@ -641,4 +641,28 @@ mod tests {
             Err(TransportError::Rejected(RejectedField::Data))
         ));
     }
+
+    #[test]
+    fn profile_name_and_enable_round_trip() {
+        use inzone_core::settings::ProfileSlot;
+        use inzone_core::write;
+
+        let mouse = FakeMouse::mouse(Link::Wired).allow_writes();
+        let slot = ProfileSlot::new(2).unwrap();
+        let long = "日本語の名前はとても長いので二つに分かれます";
+        mouse
+            .set(&write::profile_name(slot, long).unwrap())
+            .unwrap();
+        assert_eq!(mouse.profile_name(2).unwrap(), long);
+
+        mouse.set(&write::profile_name(slot, "").unwrap()).unwrap();
+        assert_eq!(mouse.profile_name(2).unwrap(), "");
+
+        let flags = [true, false, true, true];
+        mouse.set(&[write::profile_enable(flags)]).unwrap();
+        assert_eq!(
+            read::profile_enable(&mouse.get(GetIndex::ProfileEnable, 0).unwrap()).unwrap(),
+            flags
+        );
+    }
 }

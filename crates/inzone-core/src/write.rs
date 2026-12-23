@@ -24,7 +24,12 @@ pub enum EncodeError {
     MediaUsage(u16),
     #[error("a remapped button needs a target")]
     MissingTarget,
+    #[error("profile name is {0} characters, maximum is {MAX_PROFILE_NAME_CHARS}")]
+    ProfileNameTooLong(usize),
 }
+
+pub const MAX_PROFILE_NAME_CHARS: usize = 64;
+const PROFILE_NAME_CHUNK_CHARS: usize = 15;
 
 /// Consumer usages the web app lets a button send.
 pub const MEDIA_USAGES: [(&str, u16); 7] = [
@@ -54,6 +59,44 @@ fn flag(b: bool) -> u8 {
 
 pub fn active_profile(slot: ProfileSlot) -> Frame {
     Frame::set(SetIndex::ActiveProfile, Packet(0), vec![slot.get()])
+}
+
+/// Encodes which of the four onboard profile slots are enabled (bit 0 = slot 1).
+pub fn profile_enable(enabled: [bool; 4]) -> Frame {
+    let bits = enabled
+        .iter()
+        .enumerate()
+        .fold(0u8, |acc, (i, &on)| acc | (u8::from(on) << i));
+    Frame::set(SetIndex::ProfileEnable, Packet(0), vec![bits])
+}
+
+/// Encodes a profile name as multi-part frames: part 0 holds the character
+/// count, and parts 1.. carry up to 15 characters each in 4-byte UTF-8 slots.
+pub fn profile_name(slot: ProfileSlot, name: &str) -> Result<Vec<Frame>, EncodeError> {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() > MAX_PROFILE_NAME_CHARS {
+        return Err(EncodeError::ProfileNameTooLong(chars.len()));
+    }
+    let p = slot.get();
+    let mut frames = vec![Frame::set(
+        SetIndex::ProfileName,
+        Packet::new(p, 0),
+        vec![chars.len() as u8],
+    )];
+    for (i, chunk) in chars.chunks(PROFILE_NAME_CHUNK_CHARS).enumerate() {
+        let mut data = Vec::with_capacity(chunk.len() * 4);
+        for c in chunk {
+            let mut slot_bytes = [0u8; 4];
+            c.encode_utf8(&mut slot_bytes);
+            data.extend(slot_bytes);
+        }
+        frames.push(Frame::set(
+            SetIndex::ProfileName,
+            Packet::new(p, i as u8 + 1),
+            data,
+        ));
+    }
+    Ok(frames)
 }
 
 pub fn dpi(slot: ProfileSlot, dpi: Dpi) -> Frame {
@@ -371,5 +414,41 @@ mod tests {
         assert_eq!(&frames[2].data[..3], &[0xff, 0xff, 0xff]);
         assert_eq!(&frames[2].data[6..9], &[0x02, 0xcd, 0x00]);
         assert_eq!(&frames[2].data[9..12], &[0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn profile_enable_round_trips() {
+        let flags = [true, false, true, false];
+        let frame = profile_enable(flags);
+        assert_eq!(header(&frame), [0x20, 0x01, 0x00, 0x01]);
+        assert_eq!(read::profile_enable(&frame.data).unwrap(), flags);
+    }
+
+    #[test]
+    fn profile_name_round_trips_empty_ascii_and_utf8() {
+        let empty = profile_name(slot(1), "").unwrap();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].data, vec![0]);
+
+        let long = "日本語の名前はとても長いので二つに分かれます";
+        let frames = profile_name(slot(3), long).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            read::profile_name_len(&frames[0].data).unwrap() as usize,
+            long.chars().count()
+        );
+        let mut rebuilt = String::new();
+        for f in &frames[1..] {
+            rebuilt.push_str(&read::profile_name_chunk(&f.data).unwrap());
+        }
+        assert_eq!(rebuilt, long);
+
+        let max = "a".repeat(MAX_PROFILE_NAME_CHARS);
+        assert!(profile_name(slot(1), &max).is_ok());
+        let too_long = "a".repeat(MAX_PROFILE_NAME_CHARS + 1);
+        assert_eq!(
+            profile_name(slot(1), &too_long),
+            Err(EncodeError::ProfileNameTooLong(MAX_PROFILE_NAME_CHARS + 1))
+        );
     }
 }

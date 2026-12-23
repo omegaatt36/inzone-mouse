@@ -164,6 +164,14 @@ enum SetWhat {
     ActiveProfile {
         profile: u32,
     },
+    /// Rename a profile (up to 64 Unicode characters). Ignores --save.
+    ProfileName {
+        name: String,
+    },
+    /// Enable or disable a profile slot. Ignores --save.
+    ProfileEnable {
+        state: OnOff,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -331,25 +339,25 @@ fn set(
     }
 
     let slot = resolve_profile(mouse, requested)?;
-    let frame = match what {
-        SetWhat::Dpi { value } => write::dpi(slot, Dpi::new(*value)?),
+    let frames = match what {
+        SetWhat::Dpi { value } => vec![write::dpi(slot, Dpi::new(*value)?)],
         SetWhat::PollingRate { hz } => {
             let rate = PollingRate::from_hz(*hz)?;
             if mouse.link() == Some(Link::Wired) && rate.hz() > 1000 {
                 eprintln!("note: Sony lists 1000 Hz as the wired maximum");
             }
-            write::polling_rate(slot, rate)
+            vec![write::polling_rate(slot, rate)]
         }
-        SetWhat::LiftOff { distance } => write::lift_off(
+        SetWhat::LiftOff { distance } => vec![write::lift_off(
             slot,
             match distance {
                 LiftOffArg::Short => LiftOff::Short,
                 LiftOffArg::Middle => LiftOff::Middle,
                 LiftOffArg::Long => LiftOff::Long,
             },
-        ),
-        SetWhat::MotionSync { state } => write::motion_sync(slot, state.is_on()),
-        SetWhat::AngleSnap { state } => write::angle_snap(slot, state.is_on()),
+        )],
+        SetWhat::MotionSync { state } => vec![write::motion_sync(slot, state.is_on())],
+        SetWhat::AngleSnap { state } => vec![write::angle_snap(slot, state.is_on())],
         SetWhat::Led { color, brightness } => {
             let brightness = match brightness {
                 Some(b) => *b,
@@ -359,7 +367,7 @@ fn set(
                         .brightness
                 }
             };
-            write::led(slot, args::led(color, brightness)?)?
+            vec![write::led(slot, args::led(color, brightness)?)?]
         }
         SetWhat::Button { button, action } => {
             let (mode, target) = args::button_action(action)?;
@@ -378,16 +386,34 @@ fn set(
                 let (modes, targets) = with_change(mouse.buttons(slot)?);
                 check_left_click(slot, &modes, &targets, permit)?;
             }
-            frame
+            vec![frame]
+        }
+        SetWhat::ProfileName { name } => write::profile_name(slot, name)?,
+        SetWhat::ProfileEnable { state } => {
+            let dev = read::device_info(&mouse.get(GetIndex::DeviceInformation, 0)?)?;
+            let mut enabled = read::profile_enable(&mouse.get(GetIndex::ProfileEnable, 0)?)?;
+            if !state.is_on() && dev.current_profile == slot.get() {
+                bail!("cannot disable the active profile {}", slot.get());
+            }
+            enabled[usize::from(slot.get() - 1)] = state.is_on();
+            if !enabled.iter().any(|&on| on) {
+                bail!("cannot disable the last enabled profile");
+            }
+            vec![write::profile_enable(enabled)]
         }
         SetWhat::ActiveProfile { .. } => unreachable!("handled above"),
     };
+    let save = save
+        && !matches!(
+            what,
+            SetWhat::ProfileName { .. } | SetWhat::ProfileEnable { .. }
+        );
     if save && !matches!(what, SetWhat::Button { .. }) {
         // Saving also writes the buttons as they are now.
         let (modes, targets) = mouse.buttons(slot)?;
         check_left_click(slot, &modes, &targets, permit)?;
     }
-    send(mouse, &[frame], allow_write)?;
+    send(mouse, &frames, allow_write)?;
 
     if save {
         if allow_write {
