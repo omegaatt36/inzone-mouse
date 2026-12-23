@@ -54,7 +54,8 @@ enum Command {
     },
     /// Print the HID report descriptor of one interface as hex.
     Descriptor {
-        /// Path from `inzone list`, e.g. /dev/hidraw3.
+        /// Path from `inzone list`, e.g. /dev/hidraw3 on Linux or
+        /// DevSrvsID:4294969000 on macOS.
         path: String,
     },
     /// Show firmware versions, battery, current profile and profile names.

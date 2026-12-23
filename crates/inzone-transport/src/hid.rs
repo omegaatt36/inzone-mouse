@@ -12,7 +12,8 @@ use crate::{Mouse, Port, TransportError};
 /// up as several of these, one per top-level collection.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
-    /// OS specific path, e.g. `/dev/hidraw3` on Linux.
+    /// OS specific path, e.g. `/dev/hidraw3` on Linux or
+    /// `DevSrvsID:4294969000` on macOS.
     pub path: String,
     pub vid: u16,
     pub pid: u16,

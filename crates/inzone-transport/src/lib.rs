@@ -46,7 +46,7 @@ pub enum TransportError {
         #[source]
         source: HidError,
     },
-    #[error("no INZONE Mouse-A found (is it plugged in, and can this user open hidraw?)")]
+    #[error("no INZONE Mouse-A configuration interface found (is the mouse or its dongle plugged in? `inzone list` shows what the system sees)")]
     NotFound,
     #[error("more than one Mouse-A interface matches; pick one with --path: {0:?}")]
     Ambiguous(Vec<String>),
