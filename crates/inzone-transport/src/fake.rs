@@ -13,7 +13,7 @@ use std::time::Duration;
 use inzone_core::frame::{Command, Frame, Packet, FRAME_LEN};
 use inzone_core::ids::{self, Link};
 
-use crate::{Mouse, Port, TransportError};
+use crate::{Mouse, Port, PortError};
 
 const ACK: [u8; 2] = [0xec, 0xac];
 const NAK_INDEX: [u8; 3] = [0xec, 0xfa, 2];
@@ -302,7 +302,7 @@ fn name_frames(request: &Frame, name: &str) -> Vec<Frame> {
 }
 
 impl Port for FakeMouse {
-    fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), TransportError> {
+    fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError> {
         self.sent.borrow_mut().push(*frame);
         // A frame the fake cannot parse gets no answer, like a real device
         // ignoring garbage; the caller then times out.
@@ -315,7 +315,7 @@ impl Port for FakeMouse {
         Ok(())
     }
 
-    fn read(&self, _timeout: Duration) -> Result<Option<Vec<u8>>, TransportError> {
+    fn read(&self, _timeout: Duration) -> Result<Option<Vec<u8>>, PortError> {
         Ok(self.pending.borrow_mut().pop_front().map(|f| f.to_vec()))
     }
 }

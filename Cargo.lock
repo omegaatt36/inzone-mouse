@@ -3797,6 +3797,7 @@ dependencies = [
  "anyhow",
  "clap",
  "inzone-core",
+ "inzone-hid",
  "inzone-transport",
 ]
 
@@ -3817,14 +3818,24 @@ dependencies = [
  "clap",
  "gpui-kit",
  "inzone-core",
+ "inzone-hid",
  "inzone-transport",
+]
+
+[[package]]
+name = "inzone-hid"
+version = "0.0.1"
+dependencies = [
+ "hidapi",
+ "inzone-core",
+ "inzone-transport",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "inzone-transport"
 version = "0.0.1"
 dependencies = [
- "hidapi",
  "inzone-core",
  "thiserror 2.0.21",
 ]

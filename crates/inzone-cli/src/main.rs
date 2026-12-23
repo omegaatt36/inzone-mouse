@@ -12,8 +12,9 @@ use inzone_core::left_click;
 use inzone_core::read::{self, ButtonMode, KeyAction, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
 use inzone_core::write;
+use inzone_hid::{DeviceInfo, Hid};
 use inzone_transport::fake::FakeMouse;
-use inzone_transport::{DeviceInfo, Hid, Mouse, Port};
+use inzone_transport::{Mouse, Port};
 
 /// Read and change the settings of a Sony INZONE Mouse-A without a browser.
 ///

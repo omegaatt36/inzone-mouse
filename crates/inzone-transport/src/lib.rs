@@ -1,27 +1,23 @@
 //! Talking to the mouse.
 //!
-//! [`Mouse`] runs the request/answer protocol over a [`Port`]. Two ports
-//! exist: [`hid::HidPort`] for a real device through hidapi, and
-//! [`fake::FakeMouse`], which answers like the mouse so the CLI and tests run
-//! without hardware.
+//! [`Mouse`] runs the request/answer protocol over a [`Port`]. The port for a
+//! real device lives in `inzone-hid`, so nothing here needs a HID library or
+//! its system packages. [`fake::FakeMouse`] answers like the mouse, so the
+//! programs and tests run without hardware.
 //!
 //! Writes are locked by default: [`Mouse::set`] refuses until
 //! [`Mouse::allow_writes`] is called, because a wrong write changes the
 //! onboard profiles and the set layouts have not been checked on a device.
 
 pub mod fake;
-pub mod hid;
 
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hidapi::HidError;
 use inzone_core::frame::{Frame, FrameError, GetIndex, RejectedField, FRAME_LEN};
 use inzone_core::ids::Link;
 use inzone_core::read::{self, DecodeError};
 use thiserror::Error;
-
-pub use hid::{DeviceInfo, Hid};
 
 /// Gap before each request. Sony's web app waits 40 ms between packets to the
 /// mouse (5 ms for its keyboard); going faster has not been tested.
@@ -30,30 +26,16 @@ const SEND_GAP: Duration = Duration::from_millis(40);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTEMPTS: u32 = 3;
 
+/// Why a [`Port`] could not carry a report. Each port has its own causes, so
+/// they are boxed here.
+pub type PortError = Box<dyn std::error::Error + Send + Sync>;
+
 #[derive(Debug, Error)]
 pub enum TransportError {
-    #[error("start hidapi: {0}")]
-    Init(#[source] HidError),
-    #[error("open {path}: {source}")]
-    Open {
-        path: String,
-        #[source]
-        source: HidError,
-    },
-    #[error("read report descriptor of {path}: {source}")]
-    Descriptor {
-        path: String,
-        #[source]
-        source: HidError,
-    },
-    #[error("no INZONE Mouse-A configuration interface found (is the mouse or its dongle plugged in? `inzone list` shows what the system sees)")]
-    NotFound,
-    #[error("more than one Mouse-A interface matches; pick one with --path: {0:?}")]
-    Ambiguous(Vec<String>),
     #[error("write request: {0}")]
-    Write(#[source] HidError),
+    Write(#[source] PortError),
     #[error("read response: {0}")]
-    Read(#[source] HidError),
+    Read(#[source] PortError),
     #[error("no answer after {ATTEMPTS} attempts")]
     Timeout,
     #[error("mouse refused the request ({0:?} field)")]
@@ -71,9 +53,9 @@ pub enum TransportError {
 /// A channel that carries 64-byte frames to and from the mouse.
 pub trait Port {
     /// Sends one frame as an output report.
-    fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), TransportError>;
+    fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError>;
     /// Waits up to `timeout` for one input report. `None` means nothing came.
-    fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, TransportError>;
+    fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PortError>;
 }
 
 pub struct Mouse<P> {
@@ -163,11 +145,11 @@ impl<P: Port> Mouse<P> {
 
         for _ in 0..ATTEMPTS {
             thread::sleep(self.send_gap);
-            self.port.write(&encoded)?;
+            self.port.write(&encoded).map_err(TransportError::Write)?;
             let mut got = Vec::new();
             let deadline = Instant::now() + ANSWER_TIMEOUT;
             while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                let Some(raw) = self.port.read(left)? else {
+                let Some(raw) = self.port.read(left).map_err(TransportError::Read)? else {
                     break;
                 };
                 // Skip anything that is not a valid frame, as the web app does.

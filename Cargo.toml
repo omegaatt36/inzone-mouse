@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/inzone-core",
     "crates/inzone-transport",
+    "crates/inzone-hid",
     "crates/inzone-cli",
     "crates/inzone-gui",
 ]
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 inzone-core = { path = "crates/inzone-core" }
 inzone-transport = { path = "crates/inzone-transport" }
+inzone-hid = { path = "crates/inzone-hid" }
 # macos-shared-device: hidapi otherwise opens devices exclusively on macOS,
 # which takes the interface away from the system and other programs. Linux
 # hidraw is shared, and so is Chrome's WebHID on macOS.

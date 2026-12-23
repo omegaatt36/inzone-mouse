@@ -1,0 +1,13 @@
+[package]
+name = "inzone-hid"
+description = "Finds and opens a real Sony INZONE Mouse-A through hidapi."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+inzone-core.workspace = true
+inzone-transport.workspace = true
+hidapi.workspace = true
+thiserror.workspace = true

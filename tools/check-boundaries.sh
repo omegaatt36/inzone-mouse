@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Fails if a crate that must work without hardware depends on a HID library.
+# `cargo build` would not notice: the workspace builds hidapi either way.
+set -euo pipefail
+
+depends_on_hidapi() {
+    local tree
+    tree=$(cargo tree --locked -p "$1" -e normal,build,dev --prefix none --format '{p}')
+    grep -q '^hidapi ' <<<"$tree"
+}
+
+# Control: if this stops finding hidapi, the checks below prove nothing.
+if ! depends_on_hidapi inzone-hid; then
+    echo "check is broken: hidapi not found under inzone-hid" >&2
+    exit 1
+fi
+
+for crate in inzone-core inzone-transport; do
+    if depends_on_hidapi "$crate"; then
+        echo "$crate depends on hidapi; device code belongs in inzone-hid" >&2
+        exit 1
+    fi
+done
+echo "inzone-core and inzone-transport are free of hidapi"
