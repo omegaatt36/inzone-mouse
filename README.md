@@ -100,13 +100,25 @@ inzone-gui                       # the real mouse
 inzone-gui --allow-write         # let Apply send to the mouse
 ```
 
-It shows battery and firmware, the four profiles, and for the selected
-profile the DPI, polling rate, lift-off, motion sync, angle snap, status LED
-and the five buttons. Edits stay in the window until you press Apply. Writes
-follow the same rule as the CLI: without `--allow-write`, Apply only shows the
-frames it would send. With "Also save to onboard memory" on, Apply then writes
-the profile the way `inzone set --save` does. Keyboard shortcuts on buttons are
-shown but still set with the CLI.
+It shows a picture of the mouse. Click a button on it, or its label, and choose
+what the button does under the picture: the default, nothing, another mouse
+button, a media key, or a keyboard shortcut you record by pressing it. DPI,
+polling rate, lift-off, motion sync, angle snap and the status LED are beside
+the picture; a narrow window stacks everything and scrolls.
+
+Edits stay in the window until you press Apply and are marked in amber until
+then. Each profile keeps its own, so you can look at another profile or press
+Reload without losing them. Writes follow the same rule as the CLI: without
+`--allow-write`, the button only shows the frames it would send. With "Also save
+to onboard memory" on, Apply then writes the profile the way `inzone set --save`
+does.
+
+Recording a shortcut assumes a US keyboard layout and always stores the left
+Ctrl, Shift, Alt or Cmd. Combinations that the system keeps for itself never
+reach the window; set those with `inzone set button side1 key:...`.
+
+The picture is a plain outline. Which side button is in front and where the LED
+sits have not been compared with a real mouse.
 
 The protocol has one DPI value per profile, not a list of DPI stages, so the
 window shows one DPI for the selected profile.
