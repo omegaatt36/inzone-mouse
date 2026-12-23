@@ -163,7 +163,7 @@ impl SettingsView {
     pub fn load(&mut self, slot: Option<ProfileSlot>, window: &mut Window, cx: &mut Context<Self>) {
         let device = self.device.clone();
         let read = cx
-            .background_spawn(async move { device.call(move |d| device::read_snapshot(d, slot)) });
+            .background_spawn(async move { device.read(move |d| device::read_snapshot(d, slot)) });
         self.busy = true;
         self._job = Some(cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
@@ -416,7 +416,7 @@ impl SettingsView {
     ) {
         let device = self.device.clone();
         let allowed = device.writes_allowed();
-        let write = cx.background_spawn(async move { device.call(move |d| f(d, allowed)) });
+        let write = cx.background_spawn(async move { device.write(move |d| f(d, allowed)) });
         self.busy = true;
         self._job = Some(cx.spawn_in(window, async move |this, cx| {
             let result = write.await;
