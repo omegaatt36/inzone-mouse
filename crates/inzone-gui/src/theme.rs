@@ -198,18 +198,58 @@ pub enum Choice {
     Dark,
 }
 
-/// Sets the colours, and with [`Choice::System`] keeps them in step with the
-/// system for as long as `window` is open.
-pub fn init(choice: Choice, window: &mut Window, cx: &mut App) {
-    match choice {
-        Choice::Light => apply(ThemeMode::Light, cx),
-        Choice::Dark => apply(ThemeMode::Dark, cx),
-        Choice::System => {
-            apply(window.appearance().into(), cx);
-            window
-                .observe_window_appearance(|window, cx| apply(window.appearance().into(), cx))
-                .detach();
+impl Choice {
+    pub fn next(self) -> Self {
+        match self {
+            Choice::System => Choice::Light,
+            Choice::Light => Choice::Dark,
+            Choice::Dark => Choice::System,
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Choice::System => "System",
+            Choice::Light => "Light",
+            Choice::Dark => "Dark",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ThemeChoice(Choice);
+
+impl Global for ThemeChoice {}
+
+pub fn current_choice(cx: &App) -> Choice {
+    cx.try_global::<ThemeChoice>()
+        .map_or(Choice::System, |c| c.0)
+}
+
+/// Switches the active theme choice at runtime.
+pub fn set_choice(choice: Choice, window: &mut Window, cx: &mut App) {
+    cx.set_global(ThemeChoice(choice));
+    let mode = match choice {
+        Choice::Light => ThemeMode::Light,
+        Choice::Dark => ThemeMode::Dark,
+        Choice::System => window.appearance().into(),
+    };
+    apply(mode, cx);
+}
+
+/// Sets the colours and follows system appearance changes whenever the active
+/// choice is [`Choice::System`].
+pub fn init(choice: Choice, window: &mut Window, cx: &mut App) {
+    let first_init = cx.try_global::<ThemeChoice>().is_none();
+    set_choice(choice, window, cx);
+    if first_init {
+        window
+            .observe_window_appearance(|window, cx| {
+                if current_choice(cx) == Choice::System {
+                    apply(window.appearance().into(), cx);
+                }
+            })
+            .detach();
     }
 }
 
