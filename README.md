@@ -144,3 +144,8 @@ software works with.
   Sony's files to issues or pull requests.
 
 For supported software and firmware updates, use Sony's own INZONE Hub.
+
+## License
+
+[MIT](LICENSE). Dependencies keep their own licenses; anyone who distributes
+built programs has to include the notices those licenses ask for.

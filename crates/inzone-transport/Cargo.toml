@@ -3,6 +3,7 @@ name = "inzone-transport"
 description = "hidapi transport for the Sony INZONE Mouse-A."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
