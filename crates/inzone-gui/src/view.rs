@@ -8,7 +8,7 @@ use gpui_kit::base::{Radio, RadioGroup, Tab, Tabs};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
-use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
+use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
@@ -28,6 +28,7 @@ use inzone_core::left_click;
 use inzone_core::profile::{ButtonChoice, ProfileSettings};
 use inzone_core::read::{KeyAction, Led, Model, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, DPI_STEP, MAX_DPI, MIN_DPI};
+use inzone_core::write::{self, MAX_PROFILE_NAME_CHARS};
 use inzone_transport::AnyMouse;
 
 use crate::device::{self, DeviceHandle, Outcome};
@@ -91,6 +92,13 @@ struct Edit {
     edited: ProfileSettings,
 }
 
+/// Unapplied changes to a profile's name and enabled flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileMeta {
+    name: String,
+    enabled: bool,
+}
+
 /// A write that waits for the user to say yes, because it would leave them
 /// with a profile that has no left click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +114,7 @@ pub struct SettingsView {
     /// Unapplied changes, one entry per profile, so that looking at another
     /// profile does not lose them.
     edits: [Option<Edit>; 4],
+    meta_edits: [Option<ProfileMeta>; 4],
     save_after_apply: bool,
     busy: bool,
     error: Option<String>,
@@ -132,6 +141,7 @@ pub struct SettingsView {
     brightness: Entity<SliderState>,
     dpi_input: Entity<InputState>,
     dpi_slider: Entity<SliderState>,
+    profile_name_input: Entity<InputState>,
     led_picker: Entity<ColorPickerState>,
     key_select: Entity<SelectState<SearchableVec<KeyOption>>>,
     manual_shortcut: bool,
@@ -161,6 +171,9 @@ impl SettingsView {
                 .min(f64::from(MIN_DPI))
                 .max(f64::from(MAX_DPI))
                 .validate(|s, _| s.is_empty() || s.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let profile_name_input = cx.new(|cx| {
+            InputState::new(window, cx).validate(|s, _| s.chars().count() <= MAX_PROFILE_NAME_CHARS)
         });
         let led_picker = cx.new(|cx| ColorPickerState::new(window, cx));
         let key_items: Vec<KeyOption> = keys::all_key_choices()
@@ -263,6 +276,16 @@ impl SettingsView {
                     });
                 }
             }),
+            cx.subscribe(
+                &profile_name_input,
+                |this, input, event: &InputEvent, cx| {
+                    if this.syncing_controls || !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let name = input.read(cx).value().to_string();
+                    this.edit_meta(cx, |m| m.name = name);
+                },
+            ),
         ];
 
         let mut view = Self {
@@ -270,6 +293,7 @@ impl SettingsView {
             source_label,
             snapshot: None,
             edits: [None; 4],
+            meta_edits: [None, None, None, None],
             save_after_apply: true,
             busy: false,
             error: None,
@@ -290,6 +314,7 @@ impl SettingsView {
             brightness,
             dpi_input,
             dpi_slider,
+            profile_name_input,
             led_picker,
             key_select,
             manual_shortcut: false,
@@ -315,6 +340,43 @@ impl SettingsView {
     fn draft(&self) -> Option<ProfileSettings> {
         let settings = self.settings()?;
         Some(self.edits[self.edit_index()?].map_or(settings, |e| e.edited))
+    }
+
+    fn base_meta(&self) -> Option<ProfileMeta> {
+        let snap = self.snapshot.as_ref()?;
+        let i = self.edit_index()?;
+        let p = snap.profiles.get(i)?;
+        Some(ProfileMeta {
+            name: p.name.clone(),
+            enabled: p.enabled,
+        })
+    }
+
+    fn draft_meta(&self) -> Option<ProfileMeta> {
+        let base = self.base_meta()?;
+        let i = self.edit_index()?;
+        Some(self.meta_edits[i].clone().unwrap_or(base))
+    }
+
+    fn profile_dirty(&self, i: usize) -> bool {
+        self.edits[i].is_some() || self.meta_edits[i].is_some()
+    }
+
+    fn edit_meta(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ProfileMeta)) {
+        let (Some(i), Some(base)) = (self.edit_index(), self.base_meta()) else {
+            return;
+        };
+        let before = self.meta_edits[i].clone().unwrap_or_else(|| base.clone());
+        let mut after = before.clone();
+        f(&mut after);
+        if after == before {
+            return;
+        }
+        self.meta_edits[i] = (after != base).then_some(after);
+        self.last_outcome = None;
+        self.copied_undo = false;
+        self.copied_preview = false;
+        cx.notify();
     }
 
     fn edit_index(&self) -> Option<usize> {
@@ -358,6 +420,9 @@ impl SettingsView {
                 edited: e.base.rebase(&e.edited, &fresh),
             })
             .filter(|e| e.edited != e.base);
+        if let Some(base) = self.base_meta() {
+            self.meta_edits[i] = self.meta_edits[i].take().filter(|m| *m != base);
+        }
     }
 
     fn open_profile(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
@@ -382,6 +447,10 @@ impl SettingsView {
             .update(cx, |s, cx| s.set_value(dpi.to_string(), window, cx));
         self.dpi_slider
             .update(cx, |s, cx| s.set_value(dpi_to_slider(dpi), window, cx));
+        if let Some(meta) = self.draft_meta() {
+            self.profile_name_input
+                .update(cx, |s, cx| s.set_value(meta.name, window, cx));
+        }
         let led_color: Hsla = rgb(led_rgb(&draft.function.led)).into();
         self.led_picker
             .update(cx, |s, cx| s.set_value(led_color, window, cx));
@@ -428,6 +497,7 @@ impl SettingsView {
     pub fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.edit_index() {
             self.edits[i] = None;
+            self.meta_edits[i] = None;
         }
         self.last_outcome = None;
         self.confirm = None;
@@ -507,20 +577,60 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Frames for the pending edits, or why they cannot be built.
-    fn pending(&self) -> Result<(ProfileSlot, Vec<inzone_core::frame::Frame>), String> {
+    /// Frames for the pending settings + profile metadata edits, plus whether
+    /// any profile function/button settings changed (controlling `--save`).
+    fn pending_all(&self) -> Result<(ProfileSlot, Vec<inzone_core::frame::Frame>, bool), String> {
         let snap = self.snapshot.as_ref().ok_or("nothing loaded")?;
         let (Some(before), Some(after)) = (snap.settings, self.draft()) else {
             return Err("nothing loaded".into());
         };
-        let frames = before
+        let mut frames = before
             .frames_to(&after, snap.slot)
             .map_err(|e| e.to_string())?;
-        Ok((snap.slot, frames))
+        let has_settings = !frames.is_empty();
+        if let (Some(base), Some(draft)) = (self.base_meta(), self.draft_meta()) {
+            if base.name != draft.name {
+                frames.extend(
+                    write::profile_name(snap.slot, &draft.name).map_err(|e| e.to_string())?,
+                );
+            }
+            if base.enabled != draft.enabled {
+                let mut enabled = [true; 4];
+                for (i, p) in snap.profiles.iter().enumerate() {
+                    enabled[i] = if i == self.edit_index().unwrap_or(usize::MAX) {
+                        draft.enabled
+                    } else {
+                        self.meta_edits[i].as_ref().map_or(p.enabled, |m| m.enabled)
+                    };
+                }
+                if !enabled.iter().any(|&on| on) {
+                    return Err("cannot disable the last enabled profile".into());
+                }
+                frames.push(write::profile_enable(enabled));
+            }
+        }
+        Ok((snap.slot, frames, has_settings))
+    }
+
+    fn pending_changes(&self) -> Vec<model::Change> {
+        let mut out = self
+            .settings()
+            .zip(self.draft())
+            .map(|(base, draft)| model::changes(&base, &draft))
+            .unwrap_or_default();
+        if let (Some(base), Some(draft)) = (self.base_meta(), self.draft_meta()) {
+            out.extend(model::meta_changes(
+                &base.name,
+                base.enabled,
+                &draft.name,
+                draft.enabled,
+            ));
+        }
+        out
     }
 
     fn dirty(&self) -> bool {
-        matches!(self.pending(), Ok((_, frames)) if !frames.is_empty())
+        matches!(self.pending_all(), Ok((_, frames, _)) if !frames.is_empty())
     }
 
     /// Asks before `write` when `settings`, which it puts in use or into the
@@ -566,7 +676,7 @@ impl SettingsView {
     }
 
     fn send_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (slot, frames) = match self.pending() {
+        let (slot, frames, has_settings) = match self.pending_all() {
             Ok(p) => p,
             Err(err) => {
                 self.error = Some(err);
@@ -574,10 +684,16 @@ impl SettingsView {
                 return;
             }
         };
-        let save = self.save_after_apply;
-        self.run_write(slot, self.draft(), window, cx, move |d, allowed| {
-            device::apply(d, allowed, slot, &frames, save)
-        });
+        let save = self.save_after_apply && has_settings;
+        let clear_meta = self.meta_edits[usize::from(slot.get()) - 1].is_some();
+        self.run_write(
+            slot,
+            has_settings.then(|| self.draft()).flatten(),
+            clear_meta,
+            window,
+            cx,
+            move |d, allowed| device::apply(d, allowed, slot, &frames, save),
+        );
     }
 
     /// Makes the profile on show the one in use. What counts for the left
@@ -589,7 +705,7 @@ impl SettingsView {
     }
 
     fn send_activate(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_write(slot, None, window, cx, move |d, allowed| {
+        self.run_write(slot, None, false, window, cx, move |d, allowed| {
             device::activate(d, allowed, slot)
         });
     }
@@ -600,6 +716,7 @@ impl SettingsView {
         &mut self,
         slot: ProfileSlot,
         applied: Option<ProfileSettings>,
+        clear_meta: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&AnyMouse, bool) -> anyhow::Result<Outcome> + Send + 'static,
@@ -618,12 +735,16 @@ impl SettingsView {
                         view.last_outcome = Some(outcome);
                         view.error = None;
                         if sent {
+                            let idx = usize::from(slot.get()) - 1;
                             // What was sent is no longer a change, so the
                             // read below shows what the mouse made of it, not
                             // what we asked for. Edits made since stay.
-                            let edit = &mut view.edits[usize::from(slot.get()) - 1];
+                            let edit = &mut view.edits[idx];
                             if let (Some(edit), Some(applied)) = (edit.as_mut(), applied) {
                                 edit.base = applied;
+                            }
+                            if clear_meta {
+                                view.meta_edits[idx] = None;
                             }
                             view.load(Some(slot), window, cx);
                         }
@@ -859,17 +980,20 @@ impl SettingsView {
         let tabs = snap.profiles.iter().enumerate().map(|(i, p)| {
             let n = p.slot.get();
             let slot = p.slot;
-            let mut label = if p.name.is_empty() {
+            let meta = self.meta_edits[i].as_ref();
+            let shown_name = meta.map_or(p.name.as_str(), |m| m.name.as_str());
+            let shown_enabled = meta.map_or(p.enabled, |m| m.enabled);
+            let mut label = if shown_name.is_empty() {
                 format!("Profile {n}")
             } else {
-                format!("{n}. {}", p.name)
+                format!("{n}. {shown_name}")
             };
-            if !p.enabled {
+            if !shown_enabled {
                 label.push_str(" (disabled)");
             }
             let long = label.chars().count() > 14;
             let selected = slot == shown;
-            let unsaved = self.edits[i].is_some();
+            let unsaved = self.profile_dirty(i);
             let mut a11y_label = label.clone();
             if n == active {
                 a11y_label.push_str(", active");
@@ -997,6 +1121,13 @@ impl SettingsView {
                     .border_l_1()
                     .border_color(c.line)
                     .bg(c.panel)
+                    .child(
+                        self.render_profile_meta(snap, false, cx)
+                            .p_6()
+                            .gap_4()
+                            .border_b_1()
+                            .border_color(c.line),
+                    )
                     .child(self.render_sensor(snap, draft, false, cx).p_6().gap_5())
                     .child(
                         self.render_led(draft, false, cx)
@@ -1098,6 +1229,14 @@ impl SettingsView {
                     .child(div().flex_1().flex().flex_col().gap_2().children(rows)),
             )
             .child(self.render_action(snap, draft, true, cx))
+            .child(
+                self.render_profile_meta(snap, true, cx)
+                    .px_5()
+                    .py_4()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(c.line),
+            )
             .child(
                 self.render_sensor(snap, draft, true, cx)
                     .px_5()
@@ -1783,6 +1922,75 @@ impl SettingsView {
         self.settings().is_some_and(|s| get(&s) != get(draft))
     }
 
+    fn render_profile_meta(&self, snap: &Snapshot, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let c = *theme::roles(cx);
+        let (Some(base), Some(meta)) = (self.base_meta(), self.draft_meta()) else {
+            return div();
+        };
+        let is_active = snap.info.current_profile == snap.slot.get();
+        let enabled_count = snap
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                self.meta_edits[*i]
+                    .as_ref()
+                    .map_or(p.enabled, |m| m.enabled)
+            })
+            .count();
+        let lock_disable = meta.enabled && (is_active || enabled_count <= 1);
+        let name_changed = base.name != meta.name;
+        let enabled_changed = base.enabled != meta.enabled;
+        let name_revert = name_changed.then(|| {
+            revert_btn(
+                "revert-profile-name",
+                "profile name",
+                cx.listener(|this, _, window, cx| {
+                    if let Some(base) = this.base_meta() {
+                        this.edit_meta(cx, |m| m.name = base.name);
+                        this.sync_controls(window, cx);
+                    }
+                }),
+            )
+        });
+        let enabled_tip = lock_disable.then(|| {
+            info_tip(
+                "tip-profile-enabled",
+                "Cannot disable the active or last enabled profile",
+            )
+        });
+        let enabled_switch = Switch::new("profile-enabled")
+            .checked(meta.enabled)
+            .disabled(lock_disable)
+            .accessibility_label("Profile enabled")
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                let on = *on;
+                this.edit_meta(cx, |m| m.enabled = on);
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .child(heading(
+                "profile-meta-heading",
+                2,
+                format!("Profile {}", snap.slot.get()),
+            ))
+            .child(row_with(
+                label_with("Name", name_changed, None, name_revert, &c),
+                narrow,
+                div().w(px(220.)).child(
+                    Input::new(&self.profile_name_input)
+                        .aria_label("Profile name")
+                        .accessibility_id("profile-name-input"),
+                ),
+            ))
+            .child(row_with(
+                label_with("Enabled", enabled_changed, enabled_tip, None, &c),
+                narrow,
+                enabled_switch,
+            ))
+    }
+
     fn render_sensor(
         &self,
         snap: &Snapshot,
@@ -2233,7 +2441,7 @@ impl SettingsView {
             }
             None => {}
         }
-        let changes = model::changes(&self.settings()?, &self.draft()?);
+        let changes = self.pending_changes();
         let summary = match changes.as_slice() {
             [] => return None,
             [one] => div()
@@ -2409,12 +2617,9 @@ impl SettingsView {
                 c,
             )
         };
-        let other_dirty: Vec<String> = self
-            .edits
-            .iter()
-            .enumerate()
-            .filter(|&(i, e)| e.is_some() && Some(i) != self.edit_index())
-            .map(|(i, _)| (i + 1).to_string())
+        let other_dirty: Vec<String> = (0..4)
+            .filter(|&i| self.profile_dirty(i) && Some(i) != self.edit_index())
+            .map(|i| (i + 1).to_string())
             .collect();
         let other_hint = (!other_dirty.is_empty()).then(|| {
             hint(
@@ -2427,11 +2632,7 @@ impl SettingsView {
             .text_color(c.pending_text)
         });
         let diff_drawer = self.show_change_details.then(|| {
-            let changes = self
-                .settings()
-                .zip(self.draft())
-                .map(|(base, draft)| model::changes(&base, &draft))
-                .unwrap_or_default();
+            let changes = self.pending_changes();
             (changes.len() > 1).then(|| {
                 div()
                     .id("change-details")
@@ -3158,6 +3359,42 @@ mod tests {
         .unwrap();
         click(cx, window, "test-mode-toggle");
         read(cx, &view, |v| assert!(!v.test_mode));
+    }
+
+    #[gpui_kit::test]
+    fn profile_name_and_enable_edits_preview_apply_and_persist_across_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view) = open(cx, true);
+        click(cx, window, ("profile", 1usize));
+        cx.update_window(window.into(), |_, window, cx| {
+            let input = view.read(cx).profile_name_input.clone();
+            input.update(cx, |s, cx| {
+                s.set_value("Arena", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        click(cx, window, "profile-enabled");
+        read(cx, &view, |v| {
+            let meta = v.draft_meta().unwrap();
+            assert_eq!(meta.name, "Arena");
+            assert!(!meta.enabled);
+            assert!(v.dirty());
+        });
+        // Switching away and back preserves the metadata draft.
+        click(cx, window, ("profile", 0usize));
+        read(cx, &view, |v| assert!(v.profile_dirty(1)));
+        click(cx, window, ("profile", 1usize));
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            let p = &v.snapshot.as_ref().unwrap().profiles[1];
+            assert_eq!(p.name, "Arena");
+            assert!(!p.enabled);
+            assert!(!v.dirty());
+        });
     }
 
     #[gpui_kit::test]

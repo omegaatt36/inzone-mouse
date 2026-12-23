@@ -178,6 +178,39 @@ pub fn changes(base: &ProfileSettings, edited: &ProfileSettings) -> Vec<Change> 
     out
 }
 
+/// Differences in a profile's name or enabled flag.
+pub fn meta_changes(
+    base_name: &str,
+    base_enabled: bool,
+    draft_name: &str,
+    draft_enabled: bool,
+) -> Vec<Change> {
+    let mut out = Vec::new();
+    if base_name != draft_name {
+        let show = |s: &str| {
+            if s.is_empty() {
+                "(no name)".to_owned()
+            } else {
+                s.to_owned()
+            }
+        };
+        out.push(Change {
+            what: "Profile name",
+            from: show(base_name),
+            to: show(draft_name),
+        });
+    }
+    if base_enabled != draft_enabled {
+        let on = |v: bool| if v { "Enabled" } else { "Disabled" }.to_owned();
+        out.push(Change {
+            what: "Profile enabled",
+            from: on(base_enabled),
+            to: on(draft_enabled),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use inzone_core::read::{ButtonMode, ProfileFunction};

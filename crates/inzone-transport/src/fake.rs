@@ -65,6 +65,8 @@ pub struct FakeState {
     pub noisy: bool,
     /// Profiles that got the last part of a save, in order.
     pub saved: Vec<u8>,
+    /// Multi-part profile name write currently in progress: (profile, expected chars, buffer).
+    pending_name: Option<(u8, u8, String)>,
     /// What happens to the next requests, one entry each; `None` lets one
     /// through. Requests after the last entry are answered normally.
     pub faults: VecDeque<Option<Fault>>,
@@ -102,6 +104,7 @@ impl FakeState {
             button_defaults: defaults,
             noisy: false,
             saved: Vec::new(),
+            pending_name: None,
             faults: VecDeque::new(),
         }
     }
@@ -255,6 +258,50 @@ impl FakeMouse {
 
         if !(1..=4).contains(&profile) {
             return NAK_INDEX.to_vec();
+        }
+        if request.index == 0x02 {
+            let part = request.packet.part();
+            if part == 0 {
+                let [len] = d else {
+                    return NAK_LENGTH.to_vec();
+                };
+                if *len > 64 {
+                    return NAK_DATA.to_vec();
+                }
+                if *len == 0 {
+                    state.pending_name = None;
+                    state.profiles[usize::from(profile - 1)].name.clear();
+                    return ACK.to_vec();
+                }
+                state.pending_name = Some((profile, *len, String::new()));
+                return ACK.to_vec();
+            }
+            if !(1..=5).contains(&part) || !d.len().is_multiple_of(4) {
+                return NAK_LENGTH.to_vec();
+            }
+            let Some((target_profile, expected, mut buf)) = state.pending_name.take() else {
+                return NAK_DATA.to_vec();
+            };
+            if target_profile != profile {
+                return NAK_DATA.to_vec();
+            }
+            for slot in d.chunks(4) {
+                let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
+                let Ok(s) = std::str::from_utf8(&slot[..end]) else {
+                    return NAK_DATA.to_vec();
+                };
+                buf.push_str(s);
+            }
+            let count = buf.chars().count();
+            if count > usize::from(expected) {
+                return NAK_DATA.to_vec();
+            }
+            if count == usize::from(expected) {
+                state.profiles[usize::from(profile - 1)].name = buf;
+            } else {
+                state.pending_name = Some((target_profile, expected, buf));
+            }
+            return ACK.to_vec();
         }
         let p = &mut state.profiles[usize::from(profile - 1)];
         let ok = match (request.index, d) {

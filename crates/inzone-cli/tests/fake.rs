@@ -122,3 +122,59 @@ fn a_log_can_be_read_by_capture_and_is_never_overwritten() {
     assert!(!ok, "{out}");
     assert!(out.contains(file), "{out}");
 }
+
+#[test]
+fn set_profile_name_and_enable() {
+    let (ok, out) = inzone(&[
+        "--fake",
+        "wired",
+        "set",
+        "--profile",
+        "2",
+        "profile-name",
+        "FPS",
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("not sent"), "{out}");
+    assert!(out.contains("20 02 20 01 03"), "{out}");
+
+    let (ok, out) = inzone(&[
+        "--fake",
+        "wired",
+        "set",
+        "--profile",
+        "2",
+        "--allow-write",
+        "profile-name",
+        "FPS",
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("sent 2 frame(s)"), "{out}");
+
+    let (ok, out) = inzone(&[
+        "--fake",
+        "wired",
+        "set",
+        "--profile",
+        "2",
+        "--allow-write",
+        "profile-enable",
+        "off",
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("sent 1 frame(s)"), "{out}");
+
+    // Active profile 1 cannot be disabled.
+    let (ok, out) = inzone(&[
+        "--fake",
+        "wired",
+        "set",
+        "--profile",
+        "1",
+        "--allow-write",
+        "profile-enable",
+        "off",
+    ]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("active profile"), "{out}");
+}
