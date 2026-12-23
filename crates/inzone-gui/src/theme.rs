@@ -1,7 +1,8 @@
 //! The window's colours, put on top of GPUI Kit's dark theme.
 //!
 //! Blue marks the value in use, amber an edit that has not been applied. The
-//! two also differ in lightness, so they stay apart without colour vision.
+//! two also differ in lightness, so they stay apart without colour vision. Red
+//! is for warnings and errors, which always come with words.
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{rgb, App, Hsla};
@@ -38,6 +39,13 @@ pub fn pending_bg() -> Hsla {
 }
 pub fn pending_text() -> Hsla {
     rgb(0xffd58a).into()
+}
+
+pub fn warning() -> Hsla {
+    rgb(0xff8f82).into()
+}
+pub fn warning_bg() -> Hsla {
+    rgb(0x3a1a17).into()
 }
 
 pub fn apply(cx: &mut App) {

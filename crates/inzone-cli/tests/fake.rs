@@ -72,3 +72,32 @@ fn set_rejects_bad_values() {
     assert!(!ok);
     assert!(out.contains("side3"), "{out}");
 }
+
+#[test]
+fn taking_away_the_only_left_click_needs_its_own_flag() {
+    let base = ["--fake", "wired", "set", "button", "left", "off"];
+    let undo = "inzone set --profile 1 --allow-write --save button left default";
+
+    // Locked: a warning, and the frame as usual.
+    let (ok, out) = inzone(&base);
+    assert!(ok, "{out}");
+    assert!(out.contains("warning: no button would left-click"), "{out}");
+    assert!(out.contains(undo), "{out}");
+    assert!(out.contains("not sent"), "{out}");
+
+    let (ok, out) = inzone(&[&base[..], &["--allow-write"]].concat());
+    assert!(!ok, "{out}");
+    assert!(out.contains("Nothing was sent"), "{out}");
+    assert!(out.contains(undo), "{out}");
+
+    let (ok, out) = inzone(&[&base[..], &["--allow-write", "--allow-no-left-click"]].concat());
+    assert!(ok, "{out}");
+    assert!(out.contains("sent 1 frame(s)"), "{out}");
+}
+
+#[test]
+fn the_undo_command_in_the_warning_works() {
+    let undo = "--fake wired set --profile 1 --allow-write --save button left default";
+    let (ok, out) = inzone(&undo.split(' ').collect::<Vec<_>>());
+    assert!(ok, "{out}");
+}

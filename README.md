@@ -99,6 +99,12 @@ A single `set` most likely changes only the live setting; `--save` (or
 does. Firmware update and dongle pairing are not implemented and cannot be
 sent.
 
+If a change would leave a profile where no button left-clicks, `set` and `save`
+stop and print the command that undoes it, since the mouse itself could no
+longer click its way back. The same goes for switching to such a profile. Add
+`--allow-no-left-click` if that is what you want. Without `--allow-write` you
+only get the warning.
+
 Add `--fake wired` or `--fake dongle` to `info` or `get` to run against a
 simulated mouse. It answers the way `docs/protocol.md` describes, so it shows
 the CLI works end to end without hardware, but not that the doc matches the
@@ -128,6 +134,10 @@ Reload without losing them. Writes follow the same rule as the CLI: without
 `--allow-write`, the button only shows the frames it would send. With "Also save
 to onboard memory" on, Apply then writes the profile the way `inzone set --save`
 does.
+
+When no button would left-click any more, the window says so, and Apply or Make
+active asks once more before sending. The question works from the keyboard:
+Enter or Esc goes back, Tab then Enter sends.
 
 Recording a shortcut assumes a US keyboard layout and always stores the left
 Ctrl, Shift, Alt or Cmd. Combinations that the system keeps for itself never

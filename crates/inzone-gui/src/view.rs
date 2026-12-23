@@ -9,12 +9,14 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Disableable as _, Selectable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _};
 use gpui_kit::{
     canvas, div, prelude::*, px, rgb, size, AnyElement, Context, Div, Entity, FocusHandle, Hsla,
-    Keystroke, Pixels, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
+    KeyDownEvent, Keystroke, Pixels, SharedString, Size, Subscription, Task, TestSupportExt as _,
+    Window,
 };
 use inzone_core::ids::Link;
+use inzone_core::left_click;
 use inzone_core::read::{KeyAction, Led, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, DPI_STEP, MAX_DPI, MIN_DPI};
 
@@ -52,6 +54,14 @@ struct Edit {
     edited: ProfileSettings,
 }
 
+/// A write that waits for the user to say yes, because it would leave them
+/// with a profile that has no left click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Risky {
+    Apply,
+    Activate(ProfileSlot),
+}
+
 pub struct SettingsView {
     device: DeviceHandle,
     source_label: SharedString,
@@ -73,6 +83,10 @@ pub struct SettingsView {
     recorder: Option<Subscription>,
     record_error: Option<String>,
     focus: FocusHandle,
+    confirm: Option<Risky>,
+    /// The harmless answer to `confirm`. It gets the focus, so that the
+    /// question can be answered without a mouse and Enter alone sends nothing.
+    back_focus: FocusHandle,
     /// Size of the picture's area in the last frame.
     stage: Option<Size<Pixels>>,
     brightness: Entity<SliderState>,
@@ -109,6 +123,8 @@ impl SettingsView {
             recorder: None,
             record_error: None,
             focus: cx.focus_handle(),
+            confirm: None,
+            back_focus: cx.focus_handle(),
             stage: None,
             brightness,
             _brightness_changes: changes,
@@ -173,6 +189,7 @@ impl SettingsView {
 
     fn open_profile(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
         self.last_outcome = None;
+        self.confirm = None;
         self.stop_recording();
         self.load(Some(slot), window, cx);
     }
@@ -203,6 +220,8 @@ impl SettingsView {
         }
         self.edits[i] = (after.edited != after.base).then_some(after);
         self.last_outcome = None;
+        // The question was about the settings as they were.
+        self.confirm = None;
         cx.notify();
     }
 
@@ -211,6 +230,7 @@ impl SettingsView {
             self.edits[i] = None;
         }
         self.last_outcome = None;
+        self.confirm = None;
         self.stop_recording();
         self.sync_controls(window, cx);
         cx.notify();
@@ -303,7 +323,49 @@ impl SettingsView {
         matches!(self.pending(), Ok((_, frames)) if !frames.is_empty())
     }
 
+    /// Asks before `write` when `settings`, which it puts in use or into the
+    /// mouse, have no left click. Returns whether it asked. A locked window
+    /// sends nothing, so there is nothing to ask.
+    fn ask_first(
+        &mut self,
+        write: Risky,
+        settings: Option<ProfileSettings>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let safe = settings.is_none_or(|s| s.has_left_click());
+        if safe || !self.device.writes_allowed() {
+            return false;
+        }
+        self.confirm = Some(write);
+        window.focus(&self.back_focus, cx);
+        cx.notify();
+        true
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let write = self.confirm.take();
+        window.focus(&self.focus, cx);
+        match write {
+            Some(Risky::Apply) => self.send_changes(window, cx),
+            Some(Risky::Activate(slot)) => self.send_activate(slot, window, cx),
+            None => {}
+        }
+    }
+
     pub fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ask_first(Risky::Apply, self.draft(), window, cx) {
+            self.send_changes(window, cx);
+        }
+    }
+
+    fn send_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (slot, frames) = match self.pending() {
             Ok(p) => p,
             Err(err) => {
@@ -318,7 +380,15 @@ impl SettingsView {
         });
     }
 
+    /// Makes the profile on show the one in use. What counts for the left
+    /// click is what the mouse holds, not changes that are not applied yet.
     pub fn activate(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ask_first(Risky::Activate(slot), self.settings(), window, cx) {
+            self.send_activate(slot, window, cx);
+        }
+    }
+
+    fn send_activate(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
         self.run_write(slot, None, window, cx, move |d, allowed| {
             device::activate(d, allowed, slot)
         });
@@ -411,6 +481,7 @@ impl Render for SettingsView {
         };
         root.child(self.render_header(&snap, wide, cx))
             .child(body)
+            .children(self.render_left_click_warning(wide, cx))
             .child(self.render_footer(wide, cx))
     }
 }
@@ -1239,7 +1310,7 @@ impl SettingsView {
                 .into_any_element()
         };
         if let Some(err) = &self.error {
-            return Some(line(err.clone(), rgb(0xff9b8f).into()));
+            return Some(line(err.clone(), theme::warning()));
         }
         match &self.last_outcome {
             Some(Outcome::Preview { frames, then_save }) => {
@@ -1300,6 +1371,85 @@ impl SettingsView {
         )
     }
 
+    /// Shown as long as the profile, with its unapplied changes, has no left
+    /// click.
+    fn render_left_click_warning(
+        &self,
+        wide: bool,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let slot = self.snapshot.as_ref()?.slot;
+        if self.confirm.is_none() && self.draft()?.has_left_click() {
+            return None;
+        }
+        let n = slot.get();
+        let title = match self.confirm {
+            None => format!("No button left-clicks in profile {n}."),
+            Some(Risky::Apply) => format!("Send profile {n} without a left click?"),
+            Some(Risky::Activate(_)) => {
+                format!("Make profile {n} active? None of its buttons left-clicks.")
+            }
+        };
+        let answers = self.confirm.map(|_| {
+            div()
+                .flex()
+                .flex_none()
+                .gap_2()
+                .child(
+                    Button::new("confirm-back")
+                        .label("Go back")
+                        .track_focus(&self.back_focus)
+                        .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
+                )
+                .child(
+                    Button::new("confirm-send")
+                        .label("Send anyway")
+                        .border_color(theme::warning())
+                        .text_color(theme::warning())
+                        .on_click(cx.listener(|this, _, window, cx| this.go_on(window, cx))),
+                )
+        });
+        Some(
+            div()
+                .id("left-click-warning")
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if this.confirm.is_some() && event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.go_back(window, cx);
+                    }
+                }))
+                .flex_none()
+                .map(|d| if wide { d.px_6() } else { d.px_5() })
+                .py_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .border_t_1()
+                .border_color(theme::warning())
+                .bg(theme::warning_bg())
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_color(theme::warning()).child(title))
+                        .child(div().text_xs().child(
+                            "To undo it without a mouse, use Tab and Enter in this window, or run:",
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(left_click::undo_command(slot)),
+                        ),
+                )
+                .children(answers)
+                .test_support(),
+        )
+    }
+
     fn render_footer(&self, wide: bool, cx: &Context<Self>) -> Div {
         let writes = self.device.writes_allowed();
         let mode = if writes {
@@ -1330,7 +1480,7 @@ impl SettingsView {
                 Button::new("apply")
                     .primary()
                     .label(if writes { "Apply" } else { "Preview bytes" })
-                    .disabled(!dirty || self.busy)
+                    .disabled(!dirty || self.busy || self.confirm.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             );
         let state = div()
@@ -1771,5 +1921,131 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    fn turn_left_off(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+        click(cx, window, ("button", 0usize));
+        click(cx, window, ("kind", 1usize));
+    }
+
+    fn shows(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+        .unwrap()
+    }
+
+    fn left_on_mouse(v: &SettingsView) -> ButtonChoice {
+        v.snapshot.as_ref().unwrap().settings.unwrap().button(0)
+    }
+
+    #[gpui_kit::test]
+    fn sending_a_profile_without_left_click_asks_first(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        turn_left_off(cx, window);
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            assert_eq!(v.confirm, Some(Risky::Apply));
+            assert_eq!(v.last_outcome, None);
+        });
+        click(cx, window, "confirm-back");
+        read(cx, &view, |v| {
+            assert_eq!(v.confirm, None);
+            assert!(v.dirty());
+            assert_eq!(left_on_mouse(v), ButtonChoice::Default);
+        });
+        click(cx, window, "apply");
+        click(cx, window, "confirm-send");
+        read(cx, &view, |v| {
+            assert_eq!(left_on_mouse(v), ButtonChoice::Off);
+            assert!(!v.dirty());
+        });
+        // Undoing it takes no question.
+        click(cx, window, ("kind", 0usize));
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            assert_eq!(v.confirm, None);
+            assert_eq!(left_on_mouse(v), ButtonChoice::Default);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_question_can_be_answered_from_the_keyboard(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        turn_left_off(cx, window);
+        for back in ["escape", "enter"] {
+            click(cx, window, "apply");
+            type_key(cx, window, back);
+            read(cx, &view, |v| {
+                assert_eq!(v.confirm, None, "{back}");
+                assert_eq!(left_on_mouse(v), ButtonChoice::Default, "{back}");
+            });
+        }
+        click(cx, window, "apply");
+        type_key(cx, window, "tab");
+        type_key(cx, window, "enter");
+        read(cx, &view, |v| {
+            assert_eq!(left_on_mouse(v), ButtonChoice::Off)
+        });
+    }
+
+    /// A whole key press, up included, sent to whatever has the focus.
+    fn type_key(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &'static str) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn activating_goes_by_what_the_mouse_holds(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        click(cx, window, ("profile", 1usize));
+        turn_left_off(cx, window);
+        // Not applied, so the profile on the mouse still clicks.
+        click(cx, window, "activate");
+        read(cx, &view, |v| {
+            assert_eq!(v.confirm, None);
+            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 2);
+        });
+        click(cx, window, "apply");
+        click(cx, window, "confirm-send");
+
+        click(cx, window, ("profile", 0usize));
+        click(cx, window, "activate");
+        click(cx, window, ("profile", 1usize));
+        click(cx, window, "activate");
+        read(cx, &view, |v| {
+            assert_eq!(
+                v.confirm,
+                Some(Risky::Activate(ProfileSlot::new(2).unwrap()))
+            );
+            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 1);
+        });
+        click(cx, window, "confirm-send");
+        read(cx, &view, |v| {
+            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 2)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_locked_window_warns_but_does_not_ask(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        assert!(!shows(cx, window, "left-click-warning"));
+        turn_left_off(cx, window);
+        assert!(shows(cx, window, "left-click-warning"));
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            assert_eq!(v.confirm, None);
+            assert!(matches!(v.last_outcome, Some(Outcome::Preview { .. })));
+        });
+        // Another button taking over the left click settles it.
+        click(cx, window, ("button", 4usize));
+        click(cx, window, ("kind", 2usize));
+        click(cx, window, ("choice", 0usize));
+        assert!(!shows(cx, window, "left-click-warning"));
     }
 }
