@@ -3,8 +3,10 @@
 Read (and later change) the settings of a Sony INZONE Mouse-A without Chrome.
 
 Sony's own tool is a WebHID page that only runs in Chromium browsers. This is
-a Rust CLI that speaks the same HID protocol through hidapi, so it works on
-Linux, macOS and Windows, plus a GPUI desktop app on top of the same crates.
+a Rust CLI that speaks the same HID protocol through hidapi, plus a GPUI
+desktop app on top of the same crates. Both libraries support Linux, macOS and
+Windows, but so far this project has only been built and run on Linux. See
+[macOS](#macos) for what to expect there.
 
 **Status:** reads and writes are implemented, but nothing has been checked on a
 real mouse yet. Write commands print the frames they would send unless you add
@@ -21,26 +23,45 @@ real mouse yet. Write commands print the frames they would send unless you add
 
 ## Build
 
+### Linux
+
 ```sh
-# Linux needs libudev headers for hidapi
+# libudev headers are for hidapi
 sudo apt install libudev-dev
 cargo build --release -p inzone-cli
 
-# The GUI also needs these on Linux, and the latest stable Rust (GPUI
-# follows it):
+# The GUI also needs these, and Rust 1.100 or newer:
 sudo apt install pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libvulkan-dev
 cargo build --release -p inzone-gui
 ```
 
-On Linux, install `packaging/linux/70-inzone-mouse.rules` so your user can
-open the mouse without sudo.
+Install `packaging/linux/70-inzone-mouse.rules` so your user can open the mouse
+without sudo.
+
+### macOS
+
+**Not tried on a Mac yet.** The steps below come from the libraries' sources
+and docs; [docs/macos.md](docs/macos.md) says which parts are documented and
+which are inferred.
+
+```sh
+xcode-select --install          # C compiler and macOS SDK, if not there yet
+rustup update stable            # the GUI needs Rust 1.100 or newer
+
+cargo run -p inzone-cli -- --fake wired info
+cargo run -p inzone-gui -- --fake dongle
+```
+
+No Homebrew packages and no udev rule are needed, and the full Xcode app should
+not be either. The fake mouse needs no permission. With a real mouse, macOS may
+ask for Input Monitoring for the app you start the tool from, such as Terminal.
 
 ## Use
 
 ```sh
 inzone list                 # Sony HID interfaces (--all for every device)
-inzone descriptor /dev/hidraw3
+inzone descriptor /dev/hidraw3   # path from list; DevSrvsID:<number> on macOS
 inzone info                 # firmware, battery, active profile, profile names
 inzone get                  # DPI, polling rate, lift-off, LED, buttons
 inzone get --profile 2
@@ -50,7 +71,7 @@ inzone capture inzone-capture.jsonl --diff
 inzone set dpi 1600
 inzone set --profile 2 polling-rate 4000
 inzone set led ff8000 --brightness 60
-inzone set button side1 key:ctrl+c
+inzone set button side1 key:ctrl+c         # key:cmd+c on a Mac
 inzone set button side2 media:play-pause
 inzone set --allow-write --save dpi 1600   # send, then store in onboard memory
 inzone save --profile 2 --allow-write
