@@ -88,6 +88,10 @@ pub enum TransportError {
     Rejected(RejectedField),
     #[error("encode request: {0}")]
     Frame(#[from] FrameError),
+    #[error(
+        "refusing to send command {command:#04x} with index {index:#04x}: not a known set request"
+    )]
+    UnknownSet { command: u8, index: u8 },
     #[error("writes are locked; pass --allow-write to send set commands")]
     WritesLocked,
     #[error("mouse answered a set with {0:02x?} instead of an ack")]
@@ -180,9 +184,19 @@ impl<P: Port> Mouse<P> {
     /// Sends set frames one at a time, each waiting for its ack. Stops at the
     /// first refusal, so a multi-part save never runs past a part the mouse
     /// rejected.
+    ///
+    /// Nothing is sent if any frame is not one of the known set requests.
+    /// Every write goes through here, so this is what keeps dongle pairing and
+    /// firmware update from ever reaching the mouse.
     pub fn set(&self, frames: &[Frame]) -> Result<(), TransportError> {
         if !self.writes_allowed {
             return Err(TransportError::WritesLocked);
+        }
+        if let Some(frame) = frames.iter().find(|f| !f.is_known_set()) {
+            return Err(TransportError::UnknownSet {
+                command: frame.command,
+                index: frame.index,
+            });
         }
         for frame in frames {
             let got = self.exchange(frame, |got| !got.is_empty())?;
@@ -360,6 +374,39 @@ mod tests {
             Err(TransportError::WritesLocked)
         ));
         assert!(mouse.port().sent().is_empty());
+    }
+
+    #[test]
+    fn only_the_documented_set_requests_reach_the_port() {
+        // The set table in docs/protocol.md, without dongle pairing (0x04) and
+        // firmware update (0x6e).
+        let documented = [0, 1, 2, 3, 5, 6, 7, 8, 9, 0x10, 0x50];
+        for command in [0x20, 0xa0, 0x99, 0x00] {
+            for index in 0..=u8::MAX {
+                let mouse = FakeMouse::mouse(Link::Wired).allow_writes();
+                let frame = Frame {
+                    command,
+                    index,
+                    packet: inzone_core::frame::Packet::new(1, 0),
+                    data: vec![1],
+                };
+                let harmless = inzone_core::write::active_profile(
+                    inzone_core::settings::ProfileSlot::new(1).unwrap(),
+                );
+                let result = mouse.set(&[frame.clone(), harmless.clone()]);
+                if command == 0x20 && documented.contains(&index) {
+                    assert!(!mouse.port().sent().is_empty(), "{index:#04x}");
+                } else {
+                    assert!(
+                        matches!(result, Err(TransportError::UnknownSet { .. })),
+                        "{command:#04x} {index:#04x}"
+                    );
+                    // Not even the good frames around it.
+                    mouse.set(&[harmless, frame]).unwrap_err();
+                    assert!(mouse.port().sent().is_empty(), "{index:#04x}");
+                }
+            }
+        }
     }
 
     #[test]

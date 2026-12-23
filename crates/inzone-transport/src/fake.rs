@@ -287,10 +287,12 @@ impl FakeMouse {
                 p.function[0] = *v;
                 true
             }
-            (0x09, [b, mode, _, _, t0, t1, t2]) if (1..=5).contains(b) => {
+            (0x09, [b, mode, 0, 0, target @ ..])
+                if (1..=5).contains(b) && valid_mode(*mode) && valid_target(target) =>
+            {
                 let i = usize::from(b - 1);
                 p.button_modes[i] = *mode;
-                p.remap[i * 3..i * 3 + 3].copy_from_slice(&[*t0, *t1, *t2]);
+                p.remap[i * 3..i * 3 + 3].copy_from_slice(target);
                 true
             }
             (0x50, _) => match (request.packet.part(), d.len()) {
@@ -298,15 +300,16 @@ impl FakeMouse {
                     p.function.copy_from_slice(d);
                     true
                 }
-                (1, 5) => {
+                (1, 5) if d.iter().all(|&m| valid_mode(m)) => {
                     p.button_modes.copy_from_slice(d);
                     true
                 }
-                (2, 15) => {
+                (2, 15) if d.chunks(3).all(valid_target) => {
                     p.remap.copy_from_slice(d);
                     state.saved.push(profile);
                     true
                 }
+                (1, 5) | (2, 15) => false,
                 _ => return NAK_LENGTH.to_vec(),
             },
             (0x03 | 0x05..=0x10, _) => false,
@@ -320,6 +323,19 @@ impl FakeMouse {
             NAK_DATA.to_vec()
         }
     }
+}
+
+fn valid_mode(mode: u8) -> bool {
+    matches!(mode, 0xff | 0x00 | 0x40)
+}
+
+/// Takes only the target bytes that the web app sends, so that a test fails
+/// when an encoder strays from the doc.
+fn valid_target(target: &[u8]) -> bool {
+    matches!(
+        target,
+        [0xff, 0xff, 0xff] | [0x00, 1..=5, 0x00] | [0x01, _, _] | [0x02, _, 0x00]
+    )
 }
 
 /// The name answer: part 0 holds the length, then 15 characters per part,
