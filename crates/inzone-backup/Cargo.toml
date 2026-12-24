@@ -1,0 +1,16 @@
+[package]
+name = "inzone-backup"
+description = "Keeps backups of a Sony INZONE Mouse-A's settings in a folder."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+inzone-core.workspace = true
+dirs.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

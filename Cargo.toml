@@ -5,6 +5,7 @@ members = [
     "crates/inzone-transport",
     "crates/inzone-hid",
     "crates/inzone-picture",
+    "crates/inzone-backup",
     "crates/inzone-cli",
     "crates/inzone-gui",
 ]
@@ -20,6 +21,7 @@ inzone-core = { path = "crates/inzone-core" }
 inzone-transport = { path = "crates/inzone-transport" }
 inzone-hid = { path = "crates/inzone-hid" }
 inzone-picture = { path = "crates/inzone-picture" }
+inzone-backup = { path = "crates/inzone-backup" }
 # macos-shared-device: hidapi otherwise opens devices exclusively on macOS,
 # which takes the interface away from the system and other programs. Linux
 # hidraw is shared, and so is Chrome's WebHID on macOS.
@@ -29,6 +31,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 anyhow = "1"
+# Finds the folder for backups and tells the time in the user's time zone.
+dirs = "6"
+jiff = "1.1"
+tempfile = "3"
 # Exact pin: GPUI Kit 1.x is built against GPUI =0.3.0, which is pre-1.0 and
 # breaks its API between minor releases. GPUI Kit brings GPUI, its platform
 # layer (with x11 and wayland) and the component library as one dependency.

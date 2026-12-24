@@ -1,9 +1,19 @@
 //! Runs the real binary against the fake mouse, end to end.
 
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 
+/// Runs with a backup folder of its own, never the user's.
 fn inzone(args: &[&str]) -> (bool, String) {
+    let backups = tempfile::tempdir().expect("make a folder");
+    inzone_in(backups.path(), args)
+}
+
+fn inzone_in(backups: &Path, args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_inzone"))
+        .arg("--backup-dir")
+        .arg(backups)
         .args(args)
         .output()
         .expect("run inzone");
@@ -177,4 +187,49 @@ fn set_profile_name_and_enable() {
     ]);
     assert!(!ok, "{out}");
     assert!(out.contains("active profile"), "{out}");
+}
+
+#[test]
+fn a_write_backs_the_mouse_up_and_a_preview_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = || fs::read_dir(dir.path()).unwrap().count();
+    let base = ["--fake", "wired", "set", "dpi", "1600"];
+    inzone_in(dir.path(), &base);
+    assert_eq!(files(), 0);
+    let (ok, out) = inzone_in(dir.path(), &[&base[..], &["--allow-write"]].concat());
+    assert!(ok && out.contains("backup made"), "{out}");
+    assert_eq!(files(), 1);
+
+    let none = [&base[..], &["--allow-write", "--no-backup"]].concat();
+    let other = tempfile::tempdir().unwrap();
+    let (ok, out) = inzone_in(other.path(), &none);
+    assert!(ok && !out.contains("backup made"), "{out}");
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_backup_is_listed_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, out) = inzone_in(dir.path(), &["--fake", "wired", "restore"]);
+    assert!(!ok && out.contains("no backups"), "{out}");
+
+    let (ok, out) = inzone_in(dir.path(), &["--fake", "wired", "backup"]);
+    assert!(ok, "{out}");
+    let file = out.trim().to_owned();
+    let (ok, out) = inzone_in(dir.path(), &["--fake", "wired", "backups"]);
+    assert!(ok && out.contains("active 1  Fake 800, Fake 1600"), "{out}");
+    let (ok, out) = inzone_in(dir.path(), &["--fake", "wired", "restore"]);
+    assert!(ok && out.contains("holds this already"), "{out}");
+
+    // Every run gets a new fake mouse, so change the file instead: 800 DPI
+    // in profile 1 becomes 1600.
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replacen("0f 00", "1f 00", 1)).unwrap();
+    let (ok, out) = inzone_in(dir.path(), &["--fake", "wired", "restore", &file]);
+    assert!(ok && out.contains("not sent"), "{out}");
+    assert!(out.contains("20 07 10 02 1f 00"), "{out}");
+    let write = ["--fake", "wired", "restore", &file, "--allow-write"];
+    let (ok, out) = inzone_in(dir.path(), &write);
+    assert!(ok && out.contains("sent 4 frame(s)"), "{out}");
+    assert!(out.contains("checked"), "{out}");
 }

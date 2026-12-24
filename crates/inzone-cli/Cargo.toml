@@ -14,5 +14,9 @@ path = "src/main.rs"
 inzone-core.workspace = true
 inzone-transport.workspace = true
 inzone-hid.workspace = true
+inzone-backup.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
