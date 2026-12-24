@@ -4,6 +4,7 @@ members = [
     "crates/inzone-core",
     "crates/inzone-transport",
     "crates/inzone-hid",
+    "crates/inzone-picture",
     "crates/inzone-cli",
     "crates/inzone-gui",
 ]
@@ -18,6 +19,7 @@ license = "MIT OR Apache-2.0"
 inzone-core = { path = "crates/inzone-core" }
 inzone-transport = { path = "crates/inzone-transport" }
 inzone-hid = { path = "crates/inzone-hid" }
+inzone-picture = { path = "crates/inzone-picture" }
 # macos-shared-device: hidapi otherwise opens devices exclusively on macOS,
 # which takes the interface away from the system and other programs. Linux
 # hidraw is shared, and so is Chrome's WebHID on macOS.
@@ -31,3 +33,8 @@ anyhow = "1"
 # breaks its API between minor releases. GPUI Kit brings GPUI, its platform
 # layer (with x11 and wayland) and the component library as one dependency.
 gpui-kit = "=1.1.0"
+
+# Drawing the mouse takes ten times as long without optimisation, which shows
+# when turning it in a debug build.
+[profile.dev.package.inzone-picture]
+opt-level = 3
