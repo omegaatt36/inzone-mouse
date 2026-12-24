@@ -3791,14 +3791,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "inzone-backup"
+version = "0.0.1"
+dependencies = [
+ "dirs 6.0.0",
+ "inzone-core",
+ "jiff 1.1.1",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "inzone-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "inzone-backup",
  "inzone-core",
  "inzone-hid",
  "inzone-transport",
+ "tempfile",
 ]
 
 [[package]]

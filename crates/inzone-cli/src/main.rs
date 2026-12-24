@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use inzone_backup::{Kept, Store};
 use inzone_core::capture;
 use inzone_core::frame::{Frame, GetIndex};
 use inzone_core::ids::Link;
@@ -19,9 +20,10 @@ use inzone_transport::AnyMouse;
 
 /// Read and change the settings of a Sony INZONE Mouse-A without a browser.
 ///
-/// `set` and `save` only print what they would send unless --allow-write is
-/// given. Their byte layouts come from Sony's web app and have not been
-/// checked on a real mouse yet.
+/// `set`, `save` and `restore` only print what they would send unless
+/// --allow-write is given. Their byte layouts come from Sony's web app and have
+/// not been checked on a real mouse yet. Before anything is sent, the state of
+/// all four profiles goes into a backup file.
 #[derive(Parser)]
 #[command(name = "inzone", version)]
 struct Cli {
@@ -33,6 +35,10 @@ struct Cli {
     /// for `inzone capture`. It will hold your profile names.
     #[arg(long, global = true, value_name = "FILE")]
     log: Option<PathBuf>,
+    /// Folder for backups instead of the usual one, which `inzone backups`
+    /// shows.
+    #[arg(long, global = true, value_name = "DIR")]
+    backup_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -41,6 +47,7 @@ struct Cli {
 struct Connection<'a> {
     fake: Option<FakeLink>,
     log: Option<&'a Path>,
+    backup_dir: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -103,6 +110,10 @@ enum Command {
         /// Go on even if the profile ends up with no left click.
         #[arg(long, global = true)]
         allow_no_left_click: bool,
+        /// Send without making a backup first, for when the mouse cannot be
+        /// read.
+        #[arg(long, global = true)]
+        no_backup: bool,
         #[command(subcommand)]
         what: SetWhat,
     },
@@ -117,6 +128,36 @@ enum Command {
         /// Go on even if the profile has no left click.
         #[arg(long)]
         allow_no_left_click: bool,
+        /// Send without making a backup first, for when the mouse cannot be
+        /// read.
+        #[arg(long)]
+        no_backup: bool,
+    },
+    /// Put the settings, names and switches of all four profiles in a file.
+    /// Only reads the mouse. Every write makes one first by itself.
+    Backup {
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// List the backups, newest first.
+    Backups,
+    /// Put all four profiles back to how a backup has them. Prints the frames
+    /// instead of sending them unless --allow-write is given.
+    Restore {
+        /// Backup file, from `inzone backups`. Defaults to the newest, which
+        /// is from just before the last write.
+        file: Option<PathBuf>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        allow_write: bool,
+        /// Go on even if a profile in the backup has no left click.
+        #[arg(long)]
+        allow_no_left_click: bool,
+        /// Send everything in the backup without reading the mouse or backing
+        /// it up first, for when it cannot be read.
+        #[arg(long)]
+        no_backup: bool,
     },
     /// Summarize a WebHID capture written by tools/webhid-logger.js.
     Capture {
@@ -198,6 +239,7 @@ fn main() -> Result<()> {
     let connection = Connection {
         fake: cli.fake,
         log: cli.log.as_deref(),
+        backup_dir: cli.backup_dir.as_deref(),
     };
     match cli.command {
         Command::List { all } => list(all),
@@ -213,38 +255,82 @@ fn main() -> Result<()> {
             allow_write,
             save,
             allow_no_left_click,
+            no_backup,
             what,
         } => {
             let requested = profile.map(ProfileSlot::new).transpose()?;
             let permit = Permit {
                 write: allow_write,
                 no_left_click: allow_no_left_click,
+                store: connection.store_for_write(allow_write && !no_backup)?,
             };
             let mouse = connection.open(path.as_deref(), allow_write)?;
-            set(&mouse, requested, &what, save, permit)
+            set(&mouse, requested, &what, save, &permit)
         }
         Command::Save {
             profile,
             path,
             allow_write,
             allow_no_left_click,
+            no_backup,
         } => {
             let requested = profile.map(ProfileSlot::new).transpose()?;
             let permit = Permit {
                 write: allow_write,
                 no_left_click: allow_no_left_click,
+                store: connection.store_for_write(allow_write && !no_backup)?,
             };
             let mouse = connection.open(path.as_deref(), allow_write)?;
             let slot = resolve_profile(&mouse, requested)?;
             let (modes, targets) = mouse.buttons(slot)?;
-            check_left_click(slot, &modes, &targets, permit)?;
+            check_left_click(slot, &modes, &targets, &permit)?;
+            back_up_first(&mouse, &permit)?;
             send(&mouse, &mouse.save_frames(slot)?, allow_write)
+        }
+        Command::Backup { path } => {
+            let store = connection.store()?;
+            let mouse = connection.open(path.as_deref(), false)?;
+            let kept = store.keep(&mouse.back_up()?)?;
+            println!("{}", kept.path.display());
+            Ok(())
+        }
+        Command::Backups => backups(&connection.store()?),
+        Command::Restore {
+            file,
+            path,
+            allow_write,
+            allow_no_left_click,
+            no_backup,
+        } => {
+            let kept = match file {
+                Some(file) => inzone_backup::load(&file)?,
+                None => newest(&connection.store()?)?,
+            };
+            let permit = Permit {
+                write: allow_write,
+                no_left_click: allow_no_left_click,
+                store: connection.store_for_write(allow_write && !no_backup)?,
+            };
+            let mouse = connection.open(path.as_deref(), allow_write)?;
+            restore(&mouse, &kept, !no_backup, &permit)
         }
         Command::Capture { file, diff } => summarize_capture(&file, diff),
     }
 }
 
 impl Connection<'_> {
+    fn store(&self) -> Result<Store> {
+        match self.backup_dir {
+            Some(dir) => Ok(Store::new(dir)),
+            None => Store::usual(self.fake.is_some())
+                .context("no home folder to keep backups in; give one with --backup-dir"),
+        }
+    }
+
+    fn store_for_write(&self, wanted: bool) -> Result<Option<Store>> {
+        wanted.then(|| self.store()).transpose()
+    }
+
     /// Opens the fake when asked for, otherwise the real mouse, with writes
     /// locked unless `allow_write`.
     fn open(&self, path: Option<&str>, allow_write: bool) -> Result<AnyMouse> {
@@ -266,6 +352,93 @@ impl Connection<'_> {
         }
         Ok(mouse)
     }
+}
+
+fn list_unreadable(unreadable: &[(PathBuf, String)]) {
+    for (path, why) in unreadable {
+        eprintln!("warning: cannot read {}: {why}", path.display());
+    }
+}
+
+fn backups(store: &Store) -> Result<()> {
+    let listing = store.list()?;
+    println!("{}", store.dir().display());
+    if listing.kept.is_empty() {
+        println!("no backups yet");
+    }
+    for kept in &listing.kept {
+        let names: Vec<_> = kept
+            .backup
+            .profiles
+            .iter()
+            .map(|p| if p.name.is_empty() { "-" } else { &p.name })
+            .collect();
+        println!(
+            "{}  {}  active {}  {}",
+            kept.label(),
+            kept.path.file_name().unwrap_or_default().to_string_lossy(),
+            kept.backup.active.get(),
+            names.join(", ")
+        );
+    }
+    list_unreadable(&listing.unreadable);
+    Ok(())
+}
+
+fn newest(store: &Store) -> Result<Kept> {
+    let listing = store.list()?;
+    list_unreadable(&listing.unreadable);
+    match listing.kept.into_iter().next() {
+        Some(kept) => Ok(kept),
+        None => bail!("no backups in {}", store.dir().display()),
+    }
+}
+
+/// Puts the mouse back to how `kept` has it. With `read_first` only what
+/// differs is sent, otherwise everything.
+fn restore(mouse: &AnyMouse, kept: &Kept, read_first: bool, permit: &Permit) -> Result<()> {
+    println!("restoring {} ({})", kept.path.display(), kept.label());
+    for (slot, s) in kept.backup.settings()? {
+        check_left_click(slot, &s.modes, &s.targets, permit)?;
+    }
+    let now = if read_first {
+        Some(mouse.back_up().context(
+            "read the mouse; add --no-backup to send the whole backup without reading it first",
+        )?)
+    } else {
+        None
+    };
+    let frames = kept.backup.frames_from(now.as_ref())?;
+    if frames.is_empty() {
+        println!("the mouse holds this already; `inzone backups` lists older ones");
+        return Ok(());
+    }
+    if let (Some(now), Some(store)) = (&now, &permit.store) {
+        let before = store.keep(now)?;
+        println!("backup made: {}", before.path.display());
+    }
+    send(mouse, &frames, permit.write)?;
+    if permit.write {
+        let left = kept.backup.frames_from(Some(&mouse.back_up()?))?.len();
+        if left > 0 {
+            bail!("the mouse took every frame but still differs from the backup in {left}");
+        }
+        println!("checked: the mouse now reports what the backup holds");
+    }
+    Ok(())
+}
+
+/// Backs the mouse up before the first frame of a real write.
+fn back_up_first(mouse: &AnyMouse, permit: &Permit) -> Result<()> {
+    if let (true, Some(store)) = (permit.write, &permit.store) {
+        let kept = mouse
+            .back_up()
+            .map_err(anyhow::Error::from)
+            .and_then(|backup| Ok(store.keep(&backup)?))
+            .context("no backup, so nothing was sent; add --no-backup to go on without one")?;
+        println!("backup made: {}", kept.path.display());
+    }
+    Ok(())
 }
 
 fn resolve_profile(mouse: &AnyMouse, requested: Option<ProfileSlot>) -> Result<ProfileSlot> {
@@ -293,10 +466,11 @@ fn send(mouse: &AnyMouse, frames: &[Frame], allow_write: bool) -> Result<()> {
 }
 
 /// What the user allowed on the command line.
-#[derive(Clone, Copy)]
 struct Permit {
     write: bool,
     no_left_click: bool,
+    /// Where the mouse is backed up before a write. `None` leaves that out.
+    store: Option<Store>,
 }
 
 /// Warns when the profile would end up with these buttons and none of them is
@@ -305,7 +479,7 @@ fn check_left_click(
     slot: ProfileSlot,
     modes: &[ButtonMode; 5],
     targets: &[KeyAction; 5],
-    permit: Permit,
+    permit: &Permit,
 ) -> Result<()> {
     if left_click::has_left_click(modes, targets) {
         return Ok(());
@@ -327,7 +501,7 @@ fn set(
     requested: Option<ProfileSlot>,
     what: &SetWhat,
     save: bool,
-    permit: Permit,
+    permit: &Permit,
 ) -> Result<()> {
     let allow_write = permit.write;
     if let SetWhat::ActiveProfile { profile } = what {
@@ -335,6 +509,7 @@ fn set(
         let (modes, targets) = mouse.buttons(slot)?;
         check_left_click(slot, &modes, &targets, permit)?;
         let frame = write::active_profile(slot);
+        back_up_first(mouse, permit)?;
         return send(mouse, &[frame], allow_write);
     }
 
@@ -404,6 +579,7 @@ fn set(
         let (modes, targets) = mouse.buttons(slot)?;
         check_left_click(slot, &modes, &targets, permit)?;
     }
+    back_up_first(mouse, permit)?;
     send(mouse, &frames, allow_write)?;
 
     if save {
@@ -623,8 +799,9 @@ mod tests {
         let permit = Permit {
             write: true,
             no_left_click,
+            store: None,
         };
-        set(mouse, Some(ProfileSlot::new(2)?), &what, save, permit)
+        set(mouse, Some(ProfileSlot::new(2)?), &what, save, &permit)
     }
 
     fn button(button: &str, action: &str) -> SetWhat {
@@ -653,6 +830,62 @@ mod tests {
         assert!(run(&mouse, dpi.clone(), true, false).is_err());
         // Without the save, the DPI does not touch the buttons.
         run(&mouse, dpi, false, false).unwrap();
+    }
+
+    #[test]
+    fn a_write_can_be_restored_from_the_backup_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let permit = Permit {
+            write: true,
+            no_left_click: false,
+            store: Some(store.clone()),
+        };
+        let mouse = FakeMouse::mouse(Link::Wired).allow_writes().boxed();
+        let before = mouse.back_up().unwrap();
+        set(&mouse, None, &SetWhat::Dpi { value: 2400 }, true, &permit).unwrap();
+        let after = mouse.back_up().unwrap();
+
+        restore(&mouse, &newest(&store).unwrap(), true, &permit).unwrap();
+        assert_eq!(mouse.back_up().unwrap(), before);
+        // The restore was a write too, so it can be taken back the same way.
+        restore(&mouse, &newest(&store).unwrap(), true, &permit).unwrap();
+        assert_eq!(mouse.back_up().unwrap(), after);
+    }
+
+    #[test]
+    fn nothing_is_sent_when_the_backup_fails() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let permit = Permit {
+            write: true,
+            no_left_click: false,
+            store: Some(Store::new(file.path().join("sub"))),
+        };
+        let mouse = FakeMouse::mouse(Link::Wired).allow_writes().boxed();
+        let before = mouse.back_up().unwrap();
+        let what = SetWhat::Dpi { value: 2400 };
+        let err = set(&mouse, None, &what, true, &permit).unwrap_err();
+        assert!(err.to_string().contains("nothing was sent"), "{err}");
+        assert_eq!(mouse.back_up().unwrap(), before);
+    }
+
+    #[test]
+    fn restoring_a_profile_without_left_click_needs_the_flag() {
+        let kept = Kept {
+            path: "x.json".into(),
+            backup: no_click_in_profile_2().back_up().unwrap(),
+        };
+        let mouse = FakeMouse::mouse(Link::Wired).allow_writes().boxed();
+        let mut permit = Permit {
+            write: true,
+            no_left_click: false,
+            store: None,
+        };
+        let err = restore(&mouse, &kept, true, &permit).unwrap_err();
+        assert!(err.to_string().contains("profile 2"), "{err}");
+        permit.no_left_click = true;
+        restore(&mouse, &kept, true, &permit).unwrap();
+        assert_eq!(mouse.back_up().unwrap(), kept.backup);
     }
 
     #[test]
