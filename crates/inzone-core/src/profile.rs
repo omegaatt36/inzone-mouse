@@ -55,29 +55,44 @@ impl ProfileSettings {
         edited: &ProfileSettings,
         slot: ProfileSlot,
     ) -> Result<Vec<Frame>, EncodeError> {
-        let (a, b) = (&self.function, &edited.function);
+        edited.frames_since(Some(self), slot)
+    }
+
+    /// The set frames for every setting in `self`, for when it is not known
+    /// what the mouse holds.
+    pub fn all_frames(&self, slot: ProfileSlot) -> Result<Vec<Frame>, EncodeError> {
+        self.frames_since(None, slot)
+    }
+
+    fn frames_since(
+        &self,
+        before: Option<&ProfileSettings>,
+        slot: ProfileSlot,
+    ) -> Result<Vec<Frame>, EncodeError> {
+        let new = &self.function;
+        let old = before.map(|b| &b.function);
         let mut frames = Vec::new();
-        if a.dpi != b.dpi {
-            frames.push(write::dpi(slot, b.dpi));
+        if old.is_none_or(|old| old.dpi != new.dpi) {
+            frames.push(write::dpi(slot, new.dpi));
         }
-        if a.polling_rate != b.polling_rate {
-            frames.push(write::polling_rate(slot, b.polling_rate));
+        if old.is_none_or(|old| old.polling_rate != new.polling_rate) {
+            frames.push(write::polling_rate(slot, new.polling_rate));
         }
-        if a.lift_off != b.lift_off {
-            frames.push(write::lift_off(slot, b.lift_off));
+        if old.is_none_or(|old| old.lift_off != new.lift_off) {
+            frames.push(write::lift_off(slot, new.lift_off));
         }
-        if a.motion_sync != b.motion_sync {
-            frames.push(write::motion_sync(slot, b.motion_sync));
+        if old.is_none_or(|old| old.motion_sync != new.motion_sync) {
+            frames.push(write::motion_sync(slot, new.motion_sync));
         }
-        if a.angle_snap != b.angle_snap {
-            frames.push(write::angle_snap(slot, b.angle_snap));
+        if old.is_none_or(|old| old.angle_snap != new.angle_snap) {
+            frames.push(write::angle_snap(slot, new.angle_snap));
         }
-        if a.led != b.led {
-            frames.push(write::led(slot, b.led)?);
+        if old.is_none_or(|old| old.led != new.led) {
+            frames.push(write::led(slot, new.led)?);
         }
         for i in 0..BUTTONS.len() {
-            let choice = edited.button(i);
-            if self.button(i) == choice {
+            let choice = self.button(i);
+            if before.is_some_and(|b| b.button(i) == choice) {
                 continue;
             }
             let (mode, target) = match choice {
