@@ -33,7 +33,7 @@ use inzone_core::write::{self, MAX_PROFILE_NAME_CHARS};
 use inzone_transport::AnyMouse;
 
 use crate::device::{self, DeviceEvent, DeviceHandle, Outcome};
-use crate::draft::{ProfileDraft, ProfileMeta};
+use crate::draft::{Control, ProfileDraft, ProfileMeta};
 use crate::keys;
 use crate::model::{self, ActionKind, Snapshot, BUTTON_LABELS};
 use crate::picture::{self, Look, MouseAngle, StageLayout};
@@ -199,19 +199,28 @@ impl SettingsView {
                 }
                 let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
                 let value = value.start().round().clamp(0., 100.) as u8;
-                this.edit(cx, |d| d.function.led.brightness = value);
+                this.edit_from(Some(Control::Brightness), cx, |d| {
+                    d.function.led.brightness = value
+                });
+                if matches!(event, SliderEvent::Release(_)) {
+                    this.let_go();
+                }
             }),
             cx.subscribe_in(&dpi_slider, window, |this, _, event, window, cx| {
                 if this.syncing_controls {
                     return;
                 }
                 let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                let released = matches!(event, SliderEvent::Release(_));
                 let dpi = slider_to_dpi(value.start());
                 this.syncing_controls = true;
                 this.dpi_input
                     .update(cx, |s, cx| s.set_value(dpi.get().to_string(), window, cx));
                 this.syncing_controls = false;
-                this.edit(cx, |d| d.function.dpi = dpi);
+                this.edit_from(Some(Control::Dpi), cx, |d| d.function.dpi = dpi);
+                if released {
+                    this.let_go();
+                }
             }),
             cx.subscribe_in(&dpi_input, window, |this, input, event, window, cx| {
                 if this.syncing_controls {
@@ -227,7 +236,7 @@ impl SettingsView {
                                     s.set_value(dpi_to_slider(dpi.get()), window, cx)
                                 });
                                 this.syncing_controls = false;
-                                this.edit(cx, |d| d.function.dpi = dpi);
+                                this.edit_from(Some(Control::Dpi), cx, |d| d.function.dpi = dpi);
                             }
                         }
                     }
@@ -243,8 +252,9 @@ impl SettingsView {
                                 s.set_value(dpi_to_slider(dpi.get()), window, cx)
                             });
                             this.syncing_controls = false;
-                            this.edit(cx, |d| d.function.dpi = dpi);
+                            this.edit_from(Some(Control::Dpi), cx, |d| d.function.dpi = dpi);
                         }
+                        this.let_go();
                     }
                     InputEvent::Focus => {}
                 }
@@ -258,7 +268,9 @@ impl SettingsView {
                 };
                 let rgba: Rgba = (*color).into();
                 let ch = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
-                this.edit(cx, |d| {
+                // The picker does not say when a drag in it ends, so all that
+                // is picked in a row is one step.
+                this.edit_from(Some(Control::LedColour), cx, |d| {
                     d.function.led.red = ch(rgba.r);
                     d.function.led.green = ch(rgba.g);
                     d.function.led.blue = ch(rgba.b);
@@ -284,11 +296,17 @@ impl SettingsView {
             cx.subscribe(
                 &profile_name_input,
                 |this, input, event: &InputEvent, cx| {
-                    if this.syncing_controls || !matches!(event, InputEvent::Change) {
+                    if this.syncing_controls {
                         return;
                     }
-                    let name = input.read(cx).value().to_string();
-                    this.edit_meta(cx, |m| m.name = name);
+                    match event {
+                        InputEvent::Change => {
+                            let name = input.read(cx).value().to_string();
+                            this.edit_meta(Some(Control::Name), cx, |m| m.name = name);
+                        }
+                        InputEvent::PressEnter { .. } | InputEvent::Blur => this.let_go(),
+                        InputEvent::Focus => {}
+                    }
                 },
             ),
         ];
@@ -570,11 +588,16 @@ impl SettingsView {
         }
     }
 
-    fn edit_meta(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ProfileMeta)) {
+    fn edit_meta(
+        &mut self,
+        control: Option<Control>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut ProfileMeta),
+    ) {
         let (Some(i), Some(base)) = (self.edit_index(), self.base_meta()) else {
             return;
         };
-        if !self.drafts[i].edit_meta(base, f) {
+        if !self.drafts[i].edit_meta(base, control, f) {
             return;
         }
         self.last_outcome = None;
@@ -669,10 +692,21 @@ impl SettingsView {
     }
 
     pub fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ProfileSettings)) {
+        self.edit_from(None, cx, f);
+    }
+
+    /// Like [`edit`](Self::edit), for a control that passes through many
+    /// values: they are one step to undo until [`let_go`](Self::let_go).
+    fn edit_from(
+        &mut self,
+        control: Option<Control>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut ProfileSettings),
+    ) {
         let (Some(i), Some(base)) = (self.edit_index(), self.settings()) else {
             return;
         };
-        if !self.drafts[i].edit_settings(base, f) {
+        if !self.drafts[i].edit_settings(base, control, f) {
             return;
         }
         self.last_outcome = None;
@@ -681,6 +715,12 @@ impl SettingsView {
         // The question was about the settings as they were.
         self.confirm = None;
         cx.notify();
+    }
+
+    fn let_go(&mut self) {
+        if let Some(i) = self.edit_index() {
+            self.drafts[i].end_run();
+        }
     }
 
     fn set_dpi(&mut self, dpi: Dpi, window: &mut Window, cx: &mut Context<Self>) {
@@ -2133,7 +2173,7 @@ impl SettingsView {
                 "profile name",
                 cx.listener(|this, _, window, cx| {
                     if let Some(base) = this.base_meta() {
-                        this.edit_meta(cx, |m| m.name = base.name);
+                        this.edit_meta(None, cx, |m| m.name = base.name);
                         this.sync_controls(window, cx);
                     }
                 }),
@@ -2151,7 +2191,7 @@ impl SettingsView {
             .accessibility_label("Profile enabled")
             .on_click(cx.listener(|this, on: &bool, _, cx| {
                 let on = *on;
-                this.edit_meta(cx, |m| m.enabled = on);
+                this.edit_meta(None, cx, |m| m.enabled = on);
             }));
         div()
             .flex()
