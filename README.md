@@ -152,8 +152,9 @@ then, with per-field revert buttons, an expandable change list, and per-profile
 Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`, or `Cmd+Z` / `Cmd+Shift+Z` on macOS).
 Each profile keeps its own unsaved changes, so you can look at another profile
 or press Reload (`Ctrl/Cmd+R`) without losing them. Live `0x99` notifications
-from the mouse (battery level, charging, active profile and wireless link)
-update the header in place without discarding pending edits. Closing the window
+from the mouse (battery level, charging and active profile) update the window in
+place without discarding pending edits. When the dongle loses the mouse, the
+window says so, and reads the mouse again once it is back. Closing the window
 with unsaved changes asks for confirmation first.
 
 Writes follow the same rule as the CLI: without `--allow-write`, Apply
@@ -179,7 +180,8 @@ beside the recorder.
 The mouse illustration is an original clean-room vector silhouette modeled on
 the Mouse-A proportions (front-slit LED ahead of the scroll wheel, side buttons
 on the left flank, and Fnatic Orange colorway when reported by the device),
-with no Sony artwork or logos.
+with no Sony artwork or logos. Which side button is in front and where the LED
+sits have not been compared with a real mouse yet.
 
 The protocol has one DPI value per profile, not a list of DPI stages, so the
 window shows one DPI for the selected profile.
