@@ -108,7 +108,7 @@ struct Pending {
 /// What the mouse holds once a write of the user's changes has gone through.
 struct Applied {
     settings: Option<ProfileSettings>,
-    meta_sent: bool,
+    meta: Option<ProfileMeta>,
 }
 
 pub struct SettingsView {
@@ -869,7 +869,7 @@ impl SettingsView {
         let save = self.save_after_apply && has_settings;
         let applied = Applied {
             settings: has_settings.then(|| self.draft()).flatten(),
-            meta_sent: self.drafts[usize::from(slot.get()) - 1].meta().is_some(),
+            meta: self.draft_meta(),
         };
         self.run_write(slot, Some(applied), window, cx, move |d, allowed| {
             device::apply(d, allowed, slot, &frames, enable, save)
@@ -919,7 +919,7 @@ impl SettingsView {
                             // what we asked for.
                             if let Some(applied) = applied {
                                 view.drafts[usize::from(slot.get()) - 1]
-                                    .applied(applied.settings, applied.meta_sent);
+                                    .applied(applied.settings, applied.meta);
                             }
                             view.load(Some(slot), window, cx);
                         }
