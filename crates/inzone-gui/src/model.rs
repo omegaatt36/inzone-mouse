@@ -26,6 +26,17 @@ pub struct Snapshot {
     pub settings: Option<ProfileSettings>,
 }
 
+impl Snapshot {
+    /// Forgets what only the mouse itself can tell, once the dongle has lost
+    /// it. What is left is what a read without the mouse would give.
+    pub fn lose_mouse(&mut self) {
+        self.wireless_connected = Some(false);
+        self.power = None;
+        self.profiles.clear();
+        self.settings = None;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Power {
     pub level: BatteryLevel,
