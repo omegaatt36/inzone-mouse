@@ -14,9 +14,9 @@ use inzone_core::read::{self, ButtonMode, KeyAction, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
 use inzone_core::write;
 use inzone_hid::{DeviceInfo, Hid};
+use inzone_transaction::{self as transaction, Applied, Restored};
 use inzone_transport::fake::FakeMouse;
 use inzone_transport::recording::RecordingPort;
-use inzone_transaction::{self as transaction, Applied, Restored};
 use inzone_transport::AnyMouse;
 
 /// Read and change the settings of a Sony INZONE Mouse-A without a browser.
@@ -403,8 +403,9 @@ fn restore(mouse: &AnyMouse, kept: &Kept, read_first: bool, permit: &Permit) -> 
     for (slot, s) in kept.backup.settings()? {
         check_left_click(slot, &s.modes, &s.targets, permit)?;
     }
-    let plan = transaction::plan_restore(mouse, &kept.backup, read_first)
-        .context("plan restore; add --no-backup to send the whole backup without reading it first")?;
+    let plan = transaction::plan_restore(mouse, &kept.backup, read_first).context(
+        "plan restore; add --no-backup to send the whole backup without reading it first",
+    )?;
     if plan.frames.is_empty() {
         println!("the mouse holds this already; `inzone backups` lists older ones");
         return Ok(());
@@ -431,7 +432,11 @@ fn restore(mouse: &AnyMouse, kept: &Kept, read_first: bool, permit: &Permit) -> 
 }
 
 /// Runs a write after the shared checkpoint and prints its recovery path.
-fn run_write(mouse: &AnyMouse, permit: &Permit, execute: impl FnOnce() -> Result<()>) -> Result<()> {
+fn run_write(
+    mouse: &AnyMouse,
+    permit: &Permit,
+    execute: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     transaction::with_checkpoint(
         mouse,
         permit.write,
@@ -484,7 +489,10 @@ fn send(
                 );
             }
         }
-        Applied::Sent { frames, save_frames } => {
+        Applied::Sent {
+            frames,
+            save_frames,
+        } => {
             print_sent(frames);
             if save_frames > 0 {
                 print_sent(save_frames);

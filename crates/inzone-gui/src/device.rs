@@ -308,7 +308,10 @@ pub fn apply(
     }
     match transaction::apply(device, writes_allowed, &frames, save.then_some(slot))? {
         Applied::Preview { frames, then_save } => Ok(Outcome::Preview { frames, then_save }),
-        Applied::Sent { frames, save_frames } => Ok(Outcome::Sent {
+        Applied::Sent {
+            frames,
+            save_frames,
+        } => Ok(Outcome::Sent {
             frames: frames + save_frames,
             saved: save,
         }),
