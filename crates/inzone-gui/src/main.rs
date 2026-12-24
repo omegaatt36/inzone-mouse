@@ -1,4 +1,5 @@
 mod device;
+mod draft;
 mod keys;
 mod model;
 mod picture;
