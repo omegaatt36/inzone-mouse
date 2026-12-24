@@ -3,6 +3,7 @@ mod draft;
 mod keys;
 mod model;
 mod picture;
+mod portrait;
 mod theme;
 mod view;
 

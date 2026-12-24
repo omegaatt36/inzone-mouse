@@ -19,9 +19,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
 };
 use gpui_kit::{
-    canvas, div, prelude::*, px, rgb, size, AnyElement, Axis, ClipboardItem, Context, Div, Entity,
-    FocusHandle, Focusable as _, Hsla, KeyDownEvent, Keystroke, MouseButton, NavigationDirection,
-    Pixels, Rgba, Role, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
+    canvas, div, prelude::*, px, rgb, size, AnyElement, Axis, Bounds, ClipboardItem, Context,
+    Corners, DispatchPhase, Div, Entity, FocusHandle, Focusable as _, Hsla, KeyDownEvent,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    Pixels, Point, Rgba, Role, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
 };
 use inzone_core::frame::Frame;
 use inzone_core::ids::Link;
@@ -30,14 +31,20 @@ use inzone_core::profile::{ButtonChoice, ProfileSettings};
 use inzone_core::read::{BatteryLevel, KeyAction, Led, Model, Notification, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, DPI_STEP, MAX_DPI, MIN_DPI};
 use inzone_core::write::{self, MAX_PROFILE_NAME_CHARS};
+use inzone_picture::Camera;
 use inzone_transport::AnyMouse;
 
 use crate::device::{self, DeviceEvent, DeviceHandle, Outcome};
 use crate::draft::{Control, ProfileDraft, ProfileMeta};
 use crate::keys;
 use crate::model::{self, ActionKind, Snapshot, BUTTON_LABELS};
-use crate::picture::{self, Look, MouseAngle, StageLayout};
+use crate::picture::{self, Look, StageLayout};
+use crate::portrait::Portrait;
 use crate::theme::{self, Roles};
+
+/// Side of the picture in a narrow window, and while the mouse is out of reach.
+const NARROW_PICTURE: f32 = 300.;
+const SMALL_PICTURE: f32 = 260.;
 
 const DPI_PRESETS: [u32; 6] = [400, 800, 1600, 3200, 6400, 12_800];
 const LIFT_OFFS: [(LiftOff, &str); 3] = [
@@ -111,6 +118,15 @@ struct Applied {
     meta: Option<ProfileMeta>,
 }
 
+/// The picture being dragged to another angle, or about to be.
+struct Turn {
+    from: Point<Pixels>,
+    camera: Camera,
+    /// The button under the pointer, picked if this turns out to be a click.
+    button: Option<usize>,
+    moved: bool,
+}
+
 pub struct SettingsView {
     device: DeviceHandle,
     source_label: SharedString,
@@ -128,7 +144,12 @@ pub struct SettingsView {
     /// while the user is still choosing.
     kind: ActionKind,
     hovered: Option<usize>,
-    mouse_angle: MouseAngle,
+    camera: Camera,
+    turn: Option<Turn>,
+    portrait: Entity<Portrait>,
+    /// Where the picture was in the last frame.
+    portrait_bounds: Bounds<Pixels>,
+    picture_focus: FocusHandle,
     test_mode: bool,
     pressed: [bool; 5],
     /// Listens for a keyboard shortcut while it is there.
@@ -193,7 +214,10 @@ impl SettingsView {
             SelectState::new(SearchableVec::new(key_items), None, window, cx).searchable(true)
         });
 
+        let portrait = cx.new(|_| Portrait::default());
+
         let subscriptions = vec![
+            cx.observe(&portrait, |_, _, cx| cx.notify()),
             cx.subscribe(&brightness, |this, _, event, cx| {
                 if this.syncing_controls {
                     return;
@@ -317,7 +341,11 @@ impl SettingsView {
             button: 4,
             kind: ActionKind::Default,
             hovered: None,
-            mouse_angle: MouseAngle::Top,
+            camera: picture::ANGLES[0].1,
+            turn: None,
+            portrait,
+            portrait_bounds: Bounds::default(),
+            picture_focus: cx.focus_handle().tab_stop(true),
             test_mode: false,
             pressed: [false; 5],
             recorder: None,
@@ -1035,6 +1063,20 @@ impl Render for SettingsView {
                 root.child(self.render_unreachable(cx))
             };
         };
+        let look = match &draft {
+            Some(draft) => self.look(&snap, draft, &c),
+            None => self.disconnected_look(&snap, &c),
+        };
+        let side = match &draft {
+            Some(_) if wide => self.stage_layout(viewport).side,
+            Some(_) => NARROW_PICTURE,
+            None => SMALL_PICTURE,
+        };
+        let turning = self.turn.as_ref().is_some_and(|t| t.moved);
+        let camera = self.camera;
+        self.portrait.update(cx, |portrait, cx| {
+            portrait.order(camera, look.paint(), side, turning, window, cx)
+        });
         let body: AnyElement = match draft {
             Some(draft) if wide => self
                 .render_wide(&snap, &draft, viewport, cx)
@@ -1053,8 +1095,6 @@ impl Render for SettingsView {
                     )
                 };
                 if snap.wireless_connected == Some(false) {
-                    let look = self.disconnected_look(&snap, &c);
-                    const SCALE: f32 = 0.5;
                     div()
                         .flex_1()
                         .flex()
@@ -1064,14 +1104,12 @@ impl Render for SettingsView {
                         .gap_4()
                         .p_6()
                         .child(
-                            canvas(
-                                |_, _, _| (),
-                                move |bounds, _, window, _| {
-                                    picture::paint_mouse(bounds.origin, SCALE, &look, window)
-                                },
-                            )
-                            .w(px(picture::ART.0 * SCALE))
-                            .h(px(picture::ART.1 * SCALE)),
+                            // Faded: this is not what the mouse is doing now.
+                            div().opacity(0.45).child(self.render_picture(
+                                SMALL_PICTURE,
+                                false,
+                                cx,
+                            )),
                         )
                         .child(heading("message-title", 2, title))
                         .child(
@@ -1348,11 +1386,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let c = *theme::roles(cx);
-        let side = if viewport.width < px(1360.) {
-            460.
-        } else {
-            500.
-        };
+        let side = settings_width(viewport);
         div()
             .flex_1()
             .min_h_0()
@@ -1363,7 +1397,7 @@ impl SettingsView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(self.render_stage(snap, draft, viewport, side, cx))
+                    .child(self.render_stage(snap, draft, viewport, cx))
                     .child(self.render_action(snap, draft, false, cx)),
             )
             .child(
@@ -1400,7 +1434,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = *theme::roles(cx);
-        const SCALE: f32 = 0.6;
         let rows = (0..BUTTONS.len()).map(|i| {
             let colors = self.button_colors(i, draft, &c);
             Button::new(("button", i))
@@ -1437,36 +1470,17 @@ impl SettingsView {
                 .on_click(cx.listener(move |this, _, window, cx| this.select_button(i, window, cx)))
         });
         // The numbers that match the picture to the list.
-        const BADGES: [(f32, f32); 5] = [
-            (84., 122.),
-            (196., 122.),
-            (140., 118.),
-            (14., 272.),
-            (14., 202.),
-        ];
-        let look = self.look(snap, draft, &c);
+        let facing = picture::facing(self.camera);
+        let badges = picture::buttons_on(NARROW_PICTURE, self.camera)
+            .into_iter()
+            .enumerate()
+            .filter(|&(i, _)| facing[i])
+            .map(|(i, (x, y))| badge(i, &c).absolute().left(px(x - 10.)).top(px(y - 10.)));
         let picture = div()
             .relative()
             .flex_none()
-            .ml_4()
-            .w(px(picture::ART.0 * SCALE))
-            .h(px(picture::ART.1 * SCALE))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        picture::paint_mouse(bounds.origin, SCALE, &look, window)
-                    },
-                )
-                .size_full(),
-            )
-            .children(BADGES.into_iter().enumerate().map(|(i, (x, y))| {
-                badge(i, &c)
-                    .absolute()
-                    .left(px(x * SCALE - 10.))
-                    .top(px(y * SCALE - 10.))
-            }))
-            .children(self.hit_areas((0., 0.), SCALE, picture::HIT_AREAS, cx));
+            .child(self.render_picture(NARROW_PICTURE, true, cx))
+            .children(badges);
         div()
             .id("body")
             .flex_1()
@@ -1591,24 +1605,16 @@ impl SettingsView {
 
     fn look(&self, snap: &Snapshot, draft: &ProfileSettings, c: &Roles) -> Look {
         let led = draft.function.led;
-        let color: Hsla = rgb(led_rgb(&led)).into();
         let mut pending = [false; 5];
         for (i, p) in pending.iter_mut().enumerate() {
             *p = self.button_pending(i, draft);
         }
-        let led_on = led.brightness > 0;
-        let led_color = if led_on {
-            color.opacity(0.20 + 0.80 * f32::from(led.brightness) / 100.)
-        } else {
-            gpui_kit::transparent_black()
-        };
         Look {
-            selected: self.button,
+            selected: Some(self.button),
             hovered: self.hovered,
             pending,
             pressed: self.pressed,
-            led: led_color,
-            led_on,
+            led: rgb(led_rgb(&led)),
             led_brightness: led.brightness,
             model: snap.info.model,
             link: snap.link,
@@ -1620,12 +1626,11 @@ impl SettingsView {
 
     fn disconnected_look(&self, snap: &Snapshot, c: &Roles) -> Look {
         Look {
-            selected: usize::MAX,
+            selected: None,
             hovered: None,
             pending: [false; 5],
             pressed: [false; 5],
-            led: gpui_kit::transparent_black(),
-            led_on: false,
+            led: rgb(0),
             led_brightness: 0,
             model: snap.info.model,
             link: snap.link,
@@ -1635,37 +1640,180 @@ impl SettingsView {
         }
     }
 
-    /// Invisible elements over the picture that select the button they cover.
-    fn hit_areas(
+    fn stage_layout(&self, viewport: Size<Pixels>) -> StageLayout {
+        // The real size is only known once the frame is laid out; the first
+        // frame uses a guess.
+        let guess = size(
+            viewport.width - px(settings_width(viewport)),
+            viewport.height - px(304.),
+        );
+        StageLayout::new(self.stage.unwrap_or(guess), self.camera)
+    }
+
+    fn picture_button(&self, at: Point<Pixels>, cx: &Context<Self>) -> Option<usize> {
+        let b = self.portrait_bounds;
+        self.portrait.read(cx).button_at(
+            (at.x - b.origin.x) / b.size.width.max(px(1.)),
+            (at.y - b.origin.y) / b.size.height.max(px(1.)),
+        )
+    }
+
+    fn turn_by(&mut self, yaw: f32, pitch: f32, cx: &mut Context<Self>) {
+        self.camera = picture::turned(self.camera, yaw, pitch);
+        cx.notify();
+    }
+
+    fn drag_picture(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        const DEGREES_PER_POINT: f32 = 0.5;
+        /// Less than this is a click by an unsteady hand.
+        const SLACK: f32 = 4.;
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        let (dx, dy) = (f32::from(at.x - turn.from.x), f32::from(at.y - turn.from.y));
+        if !turn.moved && dx.hypot(dy) < SLACK {
+            return;
+        }
+        turn.moved = true;
+        self.camera = picture::turned(turn.camera, -dx * DEGREES_PER_POINT, dy * DEGREES_PER_POINT);
+        self.hovered = None;
+        cx.notify();
+    }
+
+    fn let_picture_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        if let Some(button) = turn.button.filter(|_| !turn.moved) {
+            self.select_button(button, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The mouse, `side` points wide and high. Clicking a button on it selects
+    /// that button; dragging it or the arrow keys turn it.
+    fn render_picture(
         &self,
-        origin: (f32, f32),
-        scale: f32,
-        areas: [(f32, f32, f32, f32); 5],
+        side: f32,
+        live: bool,
         cx: &Context<Self>,
-    ) -> Vec<impl IntoElement> {
-        areas
-            .into_iter()
-            .enumerate()
-            .filter(|(_, (_, _, w, h))| *w > 0. && *h > 0.)
-            .map(|(i, (x, y, w, h))| {
-                div()
-                    .id(("picture", i))
-                    .absolute()
-                    .left(px(origin.0 + x * scale))
-                    .top(px(origin.1 + y * scale))
-                    .w(px(w * scale))
-                    .h(px(h * scale))
-                    .cursor_pointer()
-                    .occlude()
-                    .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                        this.set_hovered(i, *on, cx);
-                    }))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.select_button(i, window, cx)),
+    ) -> impl IntoElement + use<> {
+        let c = *theme::roles(cx);
+        let image = self.portrait.read(cx).image();
+        let view = cx.weak_entity();
+        let turning = self.turn.is_some();
+        let over_button = self.hovered.is_some();
+        div()
+            .id("picture")
+            .w(px(side))
+            .h(px(side))
+            .flex_none()
+            .rounded_lg()
+            .child(
+                canvas(
+                    {
+                        let view = view.clone();
+                        move |bounds, _, cx| {
+                            view.update(cx, |view, _| view.portrait_bounds = bounds)
+                                .ok();
+                        }
+                    },
+                    move |bounds, _, window, _| {
+                        if let Some(image) = image {
+                            let _ = window.paint_image(
+                                bounds,
+                                bounds,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            );
+                        }
+                        // On the window, so that a drag may leave the picture.
+                        let moved = view.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            moved
+                                .update(cx, |view, cx| {
+                                    if view.turn.is_none() {
+                                        return;
+                                    }
+                                    if event.pressed_button == Some(MouseButton::Left) {
+                                        view.drag_picture(event.position, cx);
+                                    } else {
+                                        // Let go outside the window.
+                                        view.let_picture_go(window, cx);
+                                    }
+                                })
+                                .ok();
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                view.update(cx, |view, cx| {
+                                    view.drag_picture(event.position, cx);
+                                    view.let_picture_go(window, cx);
+                                })
+                                .ok();
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .when(live, |d| {
+                d.role(Role::Image)
+                    .aria_label("Picture of the mouse. The arrow keys turn it.")
+                    .track_focus(&self.picture_focus)
+                    .focus_visible(|s| s.bg(c.raised))
+                    .map(|d| match (turning, over_button) {
+                        (true, _) => d.cursor_grabbing(),
+                        (false, true) => d.cursor_pointer(),
+                        (false, false) => d.cursor_grab(),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.turn = Some(Turn {
+                                from: event.position,
+                                camera: this.camera,
+                                button: this.picture_button(event.position, cx),
+                                moved: false,
+                            });
+                            cx.notify();
+                        }),
                     )
-                    .test_support()
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if this.turn.is_none() {
+                            let over = this.picture_button(event.position, cx);
+                            if this.hovered != over {
+                                this.hovered = over;
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                        if !on && this.hovered.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        let (yaw, pitch) = match event.keystroke.key.as_str() {
+                            "left" => (15., 0.),
+                            "right" => (-15., 0.),
+                            "up" => (0., -10.),
+                            "down" => (0., 10.),
+                            _ => return,
+                        };
+                        if !event.keystroke.modifiers.modified() {
+                            this.turn_by(yaw, pitch, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
             })
-            .collect()
+            .test_support()
     }
 
     /// The picture with a label for each button around it and view/test controls.
@@ -1674,26 +1822,19 @@ impl SettingsView {
         snap: &Snapshot,
         draft: &ProfileSettings,
         viewport: Size<Pixels>,
-        side: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let c = *theme::roles(cx);
-        let angle = self.mouse_angle;
+        let camera = self.camera;
         let angle_switch = segmented(
             "view-angle-group",
             "Mouse view angle",
             "view-angle",
-            [
-                ("Top".into(), angle == MouseAngle::Top),
-                ("Side".into(), angle == MouseAngle::Side),
-            ],
+            // None is on once the mouse was dragged to another angle.
+            picture::ANGLES.map(|(name, at)| (name.into(), picture::same_angle(at, camera))),
             false,
             |this, i, _, cx| {
-                this.mouse_angle = if i == 0 {
-                    MouseAngle::Top
-                } else {
-                    MouseAngle::Side
-                };
+                this.camera = picture::ANGLES[i].1;
                 cx.notify();
             },
             cx,
@@ -1734,7 +1875,7 @@ impl SettingsView {
             .items_center()
             .justify_between()
             .gap_3()
-            .child(div().w(px(140.)).child(angle_switch))
+            .child(div().w(px(220.)).child(angle_switch))
             .child(
                 div()
                     .flex()
@@ -1744,10 +1885,7 @@ impl SettingsView {
                     .child(test_btn),
             );
 
-        // The real size is only known once the frame is laid out; the first
-        // frame uses a guess.
-        let guess = size(viewport.width - px(side), viewport.height - px(304.));
-        let layout = StageLayout::new_for(self.stage.unwrap_or(guess), angle);
+        let layout = self.stage_layout(viewport);
         let look = self.look(snap, draft, &c);
         let view = cx.weak_entity();
         let known = self.stage;
@@ -1758,7 +1896,7 @@ impl SettingsView {
             let was = base
                 .filter(|s| s.button(i) != draft.button(i))
                 .map(|s| format!("was {}", model::describe(s.button(i))));
-            let suffix = (angle == MouseAngle::Side && i == 1).then_some(" (far side)");
+            let suffix = (!layout.facing[i]).then_some(" (far side)");
             Button::new(("button", i))
                 .absolute()
                 .left(px(x))
@@ -1826,6 +1964,13 @@ impl SettingsView {
                 ))
             })
             .child(
+                div()
+                    .absolute()
+                    .left(px(layout.origin.0))
+                    .top(px(layout.origin.1))
+                    .child(self.render_picture(layout.side, true, cx)),
+            )
+            .child(
                 canvas(
                     move |bounds, window, cx| {
                         if known != Some(bounds.size) {
@@ -1845,7 +1990,6 @@ impl SettingsView {
                 .inset_0()
                 .size_full(),
             )
-            .children(self.hit_areas(layout.origin, layout.scale, layout.hit_areas(), cx))
             .children(labels);
         div()
             .flex_1()
@@ -3087,6 +3231,15 @@ impl SettingsView {
     }
 }
 
+/// Width of the settings beside the stage.
+fn settings_width(viewport: Size<Pixels>) -> f32 {
+    if viewport.width < px(1360.) {
+        460.
+    } else {
+        500.
+    }
+}
+
 fn mouse_button_index(button: MouseButton) -> Option<usize> {
     match button {
         MouseButton::Left => Some(0),
@@ -3386,6 +3539,26 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// Clicks a button on the picture itself, not its label.
+    fn click_on_picture(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        view: &Entity<SettingsView>,
+        button: usize,
+    ) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let (side, at) = view.read_with(cx, |v, _| {
+                let side = f32::from(v.portrait_bounds.size.width);
+                (side, picture::buttons_on(side, v.camera)[button])
+            });
+            assert!(side > 0., "no picture in the window");
+            window.click_at("picture", gpui_kit::point(px(at.0), px(at.1)), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
     fn read<R>(
         cx: &mut TestAppContext,
         view: &Entity<SettingsView>,
@@ -3540,7 +3713,7 @@ mod tests {
     fn clicking_the_picture_then_a_media_key_remaps_that_button(cx: &mut TestAppContext) {
         for size in [(1200., 820.), (760., 880.)] {
             let (window, view) = open_sized(cx, false, size);
-            click(cx, window, ("picture", 3usize));
+            click_on_picture(cx, window, &view, 3);
             click(cx, window, ("kind", 3usize));
             read(cx, &view, |v| {
                 assert_eq!(v.button, 3);
@@ -3555,6 +3728,75 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn dragging_the_picture_turns_it_without_selecting_a_button(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        let before = read(cx, &view, |v| (v.camera, v.button));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let b = window.find("picture").bounds();
+            // Onto the settings: a drag may leave the picture.
+            let to = b.center() + gpui_kit::point(px(400.), px(-30.));
+            window.drag(b.center(), to, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        read(cx, &view, |v| {
+            assert!(!picture::same_angle(v.camera, before.0));
+            assert_eq!(v.button, before.1);
+            assert!(
+                v.turn.is_none(),
+                "still turning after the button was let go"
+            );
+            assert!(!v.dirty());
+        });
+        // Every angle from the switch is still one click away.
+        click(cx, window, ("view-angle", 1usize));
+        read(cx, &view, |v| {
+            assert!(picture::same_angle(v.camera, picture::ANGLES[1].1))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_arrow_keys_turn_the_focused_picture(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        let start = read(cx, &view, |v| v.camera);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let focus = view.read(cx).picture_focus.clone();
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+        press(cx, window, "left");
+        press(cx, window, "down");
+        read(cx, &view, |v| {
+            assert!(picture::same_angle(
+                v.camera,
+                picture::turned(start, 15., 10.)
+            ))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pointing_at_a_button_on_the_picture_marks_it(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // The middle of the picture is the palm, which is no button.
+            window.hover("picture", cx);
+        })
+        .unwrap();
+        view.read_with(cx, |v, cx| {
+            assert!(v.portrait.read(cx).image().is_some(), "nothing was drawn");
+            assert_eq!(v.hovered, None);
+        });
+        click_on_picture(cx, window, &view, 0);
+        read(cx, &view, |v| {
+            assert_eq!(v.hovered, Some(0));
+            assert_eq!(v.button, 0);
+        });
     }
 
     #[gpui_kit::test]
@@ -3664,8 +3906,7 @@ mod tests {
                 let snap = v.snapshot.as_ref().unwrap();
                 let draft = v.draft().unwrap();
                 let look = v.look(snap, &draft, theme::roles(cx));
-                assert!(!look.led_on);
-                assert_eq!(look.led.a, 0.0);
+                assert_eq!(look.paint().led_on, 0.);
             });
         })
         .unwrap();
@@ -3674,18 +3915,12 @@ mod tests {
     #[gpui_kit::test]
     fn side_view_switches_and_test_mode_tracks_pressed_buttons(cx: &mut TestAppContext) {
         let (window, view) = open(cx, false);
-        click(cx, window, ("view-angle", 1usize));
-        read(cx, &view, |v| assert_eq!(v.mouse_angle, MouseAngle::Side));
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.find(("picture", 0usize));
-            window.find(("picture", 2usize));
-            window.find(("picture", 3usize));
-            window.find(("picture", 4usize));
+        click(cx, window, ("view-angle", 2usize));
+        read(cx, &view, |v| {
+            assert!(picture::same_angle(v.camera, picture::ANGLES[2].1));
             // Right button is on the far side in side view.
-            assert!(window.try_find(("picture", 1usize)).is_none());
-        })
-        .unwrap();
+            assert_eq!(picture::facing(v.camera), [true, false, true, true, true]);
+        });
         // Bidirectional hover updates hovered state
         cx.update_window(window.into(), |_, window, cx| {
             window.hover(("button", 3usize), cx);
@@ -3931,7 +4166,7 @@ mod tests {
                 }
                 for i in 0..5usize {
                     window.find(("button", i));
-                    window.find(("picture", i));
+                    window.find(("button", i));
                     window.find(("rate", i));
                 }
             })

@@ -3817,8 +3817,10 @@ dependencies = [
  "anyhow",
  "clap",
  "gpui-kit",
+ "image",
  "inzone-core",
  "inzone-hid",
+ "inzone-picture",
  "inzone-transport",
 ]
 

@@ -22,6 +22,7 @@ real mouse yet. Write commands print the frames they would send unless you add
 | `inzone-core` | frame layout, value types, decoders. No IO, unit tested. |
 | `inzone-transport` | request/answer over a `Port`, and `FakeMouse` for tests and `--fake`. No HID library. |
 | `inzone-hid` | finds and opens a real mouse through hidapi. |
+| `inzone-picture` | draws the mouse in 3D into a plain pixel buffer. No window, no GPU, no dependencies. |
 | `inzone-cli` | the `inzone` binary. |
 | `inzone-gui` | the `inzone-gui` desktop app (GPUI with GPUI Kit components). |
 
@@ -136,12 +137,12 @@ inzone-gui                       # the real mouse
 inzone-gui --allow-write         # let Apply send to the mouse
 ```
 
-It shows a shaded top-down or left-side illustration of the mouse with its
-front-slit status LED, scroll wheel and side buttons. Click a button on it, or
-its label, and choose what the button does under the picture: the default,
-nothing, another mouse button, a media key, or a keyboard shortcut. Switch
-between Top and Side views or enable **Test buttons** to watch live clicks
-depress the matching button on the illustration. Profile name and enabled
+It shows the mouse in 3D, lit in the colour of its status LED. Drag it, or
+focus it and use the arrow keys, to turn it; **Angled**, **Top** and **Side**
+jump to fixed angles. Click a button on it, or its label, and choose what the
+button does under the picture: the default, nothing, another mouse button, a
+media key, or a keyboard shortcut. Enable **Test buttons** to watch live clicks
+push in the matching button. Profile name and enabled
 state, DPI (direct numeric entry, logarithmic slider and presets), polling
 rate, lift-off, motion sync, angle snap and the status LED (presets and full
 24-bit RGB picker) sit beside the picture; a narrow window stacks everything
@@ -177,11 +178,19 @@ button binds Escape explicitly. For combinations the OS intercepts (such as
 Alt+Tab), right-side modifiers, or numpad keys, open **Pick manually** right
 beside the recorder.
 
-The mouse illustration is an original clean-room vector silhouette modeled on
-the Mouse-A proportions (front-slit LED ahead of the scroll wheel, side buttons
-on the left flank, and Fnatic Orange colorway when reported by the device),
-with no Sony artwork or logos. Which side button is in front and where the LED
-sits have not been compared with a real mouse yet.
+The mouse is our own model, with no Sony images, 3D files or logos. Its size is
+the published 119.8 x 64.2 x 40.8 mm; the outline and the places of the buttons,
+the wheel and the LED were measured from published photos. The curves between
+the outlines, the colours and the finish are by eye. Which of the two side
+buttons the mouse calls Side 1 has not been checked on a real one yet.
+
+GPUI has no 3D, so `inzone-picture` draws the mouse on the CPU, off the UI
+thread, and the window shows the result as an image. Nothing is drawn while
+nothing changes. To see how fast that is on your machine:
+
+```sh
+cargo run --release -p inzone-picture --example speed
+```
 
 The protocol has one DPI value per profile, not a list of DPI stages, so the
 window shows one DPI for the selected profile.
