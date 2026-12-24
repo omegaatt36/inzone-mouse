@@ -379,33 +379,38 @@ impl SettingsView {
     ) {
         match event {
             DeviceEvent::Notification(notif) => {
-                let mut reconnect_slot = None;
-                if let Some(snap) = self.snapshot.as_mut() {
-                    match notif {
-                        Notification::ActiveProfile(slot) => {
-                            snap.info.current_profile = slot.get();
-                        }
-                        Notification::WirelessConnected(connected) => {
-                            let was_disconnected = snap.wireless_connected == Some(false);
-                            snap.wireless_connected = Some(connected);
-                            if was_disconnected && connected {
-                                reconnect_slot = Some(snap.slot);
-                            }
-                        }
-                        Notification::Charging(charging) => {
-                            if let Some(power) = snap.power.as_mut() {
-                                power.charging = charging;
-                            }
-                        }
-                        Notification::Battery(level) => {
-                            if let Some(power) = snap.power.as_mut() {
-                                power.level = level;
-                            }
+                let Some(snap) = self.snapshot.as_mut() else {
+                    return;
+                };
+                match notif {
+                    Notification::ActiveProfile(slot) => {
+                        snap.info.current_profile = slot.get();
+                    }
+                    // On the cable the radio link does not matter.
+                    Notification::WirelessConnected(_) if snap.link != Some(Link::Dongle) => {}
+                    Notification::WirelessConnected(false) => {
+                        snap.lose_mouse();
+                        self.stop_recording();
+                        if self.confirm != Some(Risky::CloseWindow) {
+                            self.confirm = None;
                         }
                     }
-                }
-                if let Some(slot) = reconnect_slot {
-                    self.load(Some(slot), window, cx);
+                    Notification::WirelessConnected(true) => {
+                        if snap.wireless_connected == Some(false) {
+                            let slot = snap.slot;
+                            self.load(Some(slot), window, cx);
+                        }
+                    }
+                    Notification::Charging(charging) => {
+                        if let Some(power) = snap.power.as_mut() {
+                            power.charging = charging;
+                        }
+                    }
+                    Notification::Battery(level) => {
+                        if let Some(power) = snap.power.as_mut() {
+                            power.level = level;
+                        }
+                    }
                 }
                 cx.notify();
             }
@@ -454,22 +459,29 @@ impl SettingsView {
         (0..4).any(|i| self.profile_dirty(i))
     }
 
+    /// The changes on screen. `None` while the mouse is out of reach, when they
+    /// are kept but not shown.
+    fn shown_draft(&self) -> Option<&ProfileDraft> {
+        self.settings()?;
+        Some(&self.drafts[self.edit_index()?])
+    }
+
     fn can_undo(&self) -> bool {
-        self.edit_index().is_some_and(|i| self.drafts[i].can_undo())
+        self.shown_draft().is_some_and(ProfileDraft::can_undo)
     }
 
     fn can_redo(&self) -> bool {
-        self.edit_index().is_some_and(|i| self.drafts[i].can_redo())
+        self.shown_draft().is_some_and(ProfileDraft::can_redo)
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit_index().is_some_and(|i| self.drafts[i].undo()) {
+        if self.can_undo() && self.edit_index().is_some_and(|i| self.drafts[i].undo()) {
             self.after_history_step(window, cx);
         }
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit_index().is_some_and(|i| self.drafts[i].redo()) {
+        if self.can_redo() && self.edit_index().is_some_and(|i| self.drafts[i].redo()) {
             self.after_history_step(window, cx);
         }
     }
@@ -3746,6 +3758,43 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn losing_the_mouse_says_so_and_getting_it_back_reads_it_again(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        click(cx, window, "increment");
+        let connected = |cx: &mut TestAppContext, on| {
+            cx.update_window(window.into(), |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    let event = DeviceEvent::Notification(Notification::WirelessConnected(on));
+                    v.handle_event(event, window, cx)
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        connected(cx, false);
+        assert!(!shows(cx, window, "profile-enabled"));
+        read(cx, &view, |v| {
+            assert!(!v.dirty());
+            assert!(!v.can_undo());
+            assert!(v.profile_dirty(0));
+        });
+
+        connected(cx, true);
+        assert!(shows(cx, window, "profile-enabled"));
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 850);
+        });
+
+        // Plugged in, the mouse may well report that its radio link is gone.
+        view.update(cx, |v, _| {
+            v.snapshot.as_mut().unwrap().link = Some(Link::Wired);
+        });
+        connected(cx, false);
+        assert!(shows(cx, window, "profile-enabled"));
     }
 
     #[gpui_kit::test]
