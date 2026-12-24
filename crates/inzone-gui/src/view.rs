@@ -121,7 +121,6 @@ pub struct SettingsView {
     save_after_apply: bool,
     busy: bool,
     error: Option<String>,
-    battery_notice: Option<String>,
     last_outcome: Option<Outcome>,
     /// The button the action panel is about.
     button: usize,
@@ -302,7 +301,6 @@ impl SettingsView {
             save_after_apply: true,
             busy: false,
             error: None,
-            battery_notice: None,
             last_outcome: None,
             // Side 2: the main buttons are the ones people rarely remap.
             button: 4,
@@ -403,8 +401,6 @@ impl SettingsView {
                             if let Some(power) = snap.power.as_mut() {
                                 power.level = level;
                             }
-                            self.battery_notice = (level == BatteryLevel::Low)
-                                .then(|| "Battery is low (about 20%).".to_owned());
                         }
                     }
                 }
@@ -2560,6 +2556,13 @@ impl SettingsView {
             ))
     }
 
+    fn battery_low(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.power)
+            .is_some_and(|p| p.level == BatteryLevel::Low && !p.charging)
+    }
+
     /// One line on where things stand, most pressing first.
     fn render_status(&self, c: &Roles, cx: &Context<Self>) -> Option<AnyElement> {
         let line = |text: String, color: Hsla, assertive: bool| {
@@ -2569,9 +2572,6 @@ impl SettingsView {
         };
         if let Some(err) = &self.error {
             return Some(line(err.clone(), c.warning, true));
-        }
-        if let Some(notice) = &self.battery_notice {
-            return Some(line(notice.clone(), c.pending_text, true));
         }
         match &self.last_outcome {
             Some(Outcome::Preview { frames, then_save }) => {
@@ -2875,6 +2875,17 @@ impl SettingsView {
             )
             .text_color(c.pending_text)
         });
+        // A line of its own: it stays for as long as the battery is low, which
+        // would hide whatever Apply has to say.
+        let low_battery = self.battery_low().then(|| {
+            div()
+                .id("battery-low")
+                .child(
+                    LiveRegion::new("battery-live", "Battery is low (about 20%).")
+                        .text_color(c.pending_text),
+                )
+                .test_support()
+        });
         let diff_drawer = self.show_change_details.then(|| {
             let changes = self.pending_changes();
             (changes.len() > 1).then(|| {
@@ -2965,6 +2976,7 @@ impl SettingsView {
             .flex_col()
             .gap_1()
             .children(self.render_status(c, cx))
+            .children(low_battery)
             .children(other_hint)
             .child(mode);
         let bar = div()
@@ -3725,7 +3737,6 @@ mod tests {
                 assert_eq!(snap.power.unwrap().level, BatteryLevel::Low);
                 assert!(snap.power.unwrap().charging);
                 assert_eq!(snap.info.current_profile, 3);
-                assert!(v.battery_notice.is_some());
                 assert_eq!(v.draft().unwrap().function.dpi.get(), 850);
                 assert!(v.dirty());
 
@@ -3735,6 +3746,28 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_low_battery_does_not_hide_what_apply_did(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        let notify = |cx: &mut TestAppContext, notification| {
+            cx.update_window(window.into(), |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.handle_event(DeviceEvent::Notification(notification), window, cx)
+                })
+            })
+            .unwrap();
+        };
+        notify(cx, Notification::Battery(BatteryLevel::Low));
+        click(cx, window, "increment");
+        click(cx, window, "apply");
+        assert!(shows(cx, window, "battery-low"));
+        // The button that comes with the previewed frames.
+        assert!(shows(cx, window, "copy-preview"));
+
+        notify(cx, Notification::Charging(true));
+        assert!(!shows(cx, window, "battery-low"));
     }
 
     #[gpui_kit::test]
