@@ -177,7 +177,7 @@ impl FakeMouse {
     fn encoded_answers(&self, request: &Frame) -> Result<Vec<Vec<u8>>, PortError> {
         self.answer(request)
             .iter()
-            .map(|f| Ok(f.encode()?.to_vec()))
+            .map(|f| Ok(f.encode_answer()?.to_vec()))
             .collect()
     }
 
@@ -430,7 +430,7 @@ impl Port for FakeMouse {
 
         // A frame the fake cannot parse gets no answer, like a real device
         // ignoring garbage; the caller then times out.
-        let Ok(request) = Frame::decode(frame) else {
+        let Ok(request) = Frame::decode_request(frame) else {
             return Ok(());
         };
         let mut delay = Duration::ZERO;
@@ -441,7 +441,7 @@ impl Port for FakeMouse {
                 data: vec![0xec, 0xfa, code],
                 ..request
             }
-            .encode()?
+            .encode_answer()?
             .to_vec()],
             Some(Fault::Late(by)) => {
                 delay = by;
@@ -469,7 +469,7 @@ impl Port for FakeMouse {
             _ => {
                 drop(pending);
                 if let Some(notif) = self.state.borrow_mut().queued_notifications.pop_front() {
-                    return Ok(Some(notif.encode()?.to_vec()));
+                    return Ok(Some(notif.encode_answer()?.to_vec()));
                 }
                 self.now.set(give_up);
                 Ok(None)

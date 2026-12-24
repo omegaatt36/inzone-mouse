@@ -10,6 +10,8 @@ use crate::capture::encode_hex;
 
 pub const FRAME_LEN: usize = 64;
 pub const MAX_DATA_LEN: usize = 60;
+/// Bytes that one character of a profile name takes on the wire.
+pub const NAME_SLOT_LEN: usize = 4;
 
 /// Response data that means the command was accepted.
 const ACK: [u8; 2] = [0xec, 0xac];
@@ -34,6 +36,14 @@ impl Command {
             _ => None,
         }
     }
+}
+
+/// Who sent a frame. A refusal and a piece of a profile name can have the same
+/// header, and only the sender tells which one it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sender {
+    Host,
+    Mouse,
 }
 
 /// `index` values for `Command::Get`.
@@ -166,7 +176,7 @@ pub struct Frame {
     pub command: u8,
     pub index: u8,
     pub packet: Packet,
-    /// Only the first `data_len` bytes are meaningful.
+    /// The meaningful bytes, without the zero padding.
     pub data: Vec<u8>,
 }
 
@@ -192,7 +202,17 @@ impl Frame {
         }
     }
 
+    /// The bytes of a request.
     pub fn encode(&self) -> Result<[u8; FRAME_LEN], FrameError> {
+        self.encode_from(Sender::Host)
+    }
+
+    /// The bytes of something the mouse says. For devices played in software.
+    pub fn encode_answer(&self) -> Result<[u8; FRAME_LEN], FrameError> {
+        self.encode_from(Sender::Mouse)
+    }
+
+    fn encode_from(&self, sender: Sender) -> Result<[u8; FRAME_LEN], FrameError> {
         if self.data.len() > MAX_DATA_LEN {
             return Err(FrameError::DataTooLong(self.data.len()));
         }
@@ -200,7 +220,8 @@ impl Frame {
         out[0] = self.command;
         out[1] = self.index;
         out[2] = self.packet.0;
-        out[3] = self.data.len() as u8;
+        let unit = data_len_unit(sender, self.command, self.index, self.packet);
+        out[3] = self.data.len().div_ceil(unit) as u8;
         out[4..4 + self.data.len()].copy_from_slice(&self.data);
         Ok(out)
     }
@@ -213,20 +234,31 @@ impl Frame {
 
     /// Parses an input report. Trailing padding past `data_len` is dropped.
     pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
+        Self::decode_from(Sender::Mouse, bytes)
+    }
+
+    /// Parses a request. For devices played in software.
+    pub fn decode_request(bytes: &[u8]) -> Result<Self, FrameError> {
+        Self::decode_from(Sender::Host, bytes)
+    }
+
+    fn decode_from(sender: Sender, bytes: &[u8]) -> Result<Self, FrameError> {
         if bytes.len() != FRAME_LEN {
             return Err(FrameError::BadLength(bytes.len()));
         }
         if Command::from_byte(bytes[0]).is_none() {
             return Err(FrameError::UnknownCommand(bytes[0]));
         }
-        let len = bytes[3] as usize;
+        let packet = Packet(bytes[2]);
+        let unit = data_len_unit(sender, bytes[0], bytes[1], packet);
+        let len = usize::from(bytes[3]) * unit;
         if len > MAX_DATA_LEN {
             return Err(FrameError::DataTooLong(len));
         }
         Ok(Self {
             command: bytes[0],
             index: bytes[1],
-            packet: Packet(bytes[2]),
+            packet,
             data: bytes[4..4 + len].to_vec(),
         })
     }
@@ -259,9 +291,41 @@ impl Frame {
     }
 }
 
+/// How many bytes one count of `data_len` stands for. It counts bytes, except
+/// in the parts of a profile name that hold characters, where it counts those.
+fn data_len_unit(sender: Sender, command: u8, index: u8, packet: Packet) -> usize {
+    let carries_name = match sender {
+        Sender::Host => command == Command::Set as u8 && index == SetIndex::ProfileName as u8,
+        Sender::Mouse => command == Command::Get as u8 && index == GetIndex::ProfileName as u8,
+    };
+    if carries_name && packet.part() > 0 {
+        NAME_SLOT_LEN
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_len_counts_characters_in_name_parts_only() {
+        // "Hi" as the mouse sends it: two characters, four bytes each.
+        let mut raw = [0u8; FRAME_LEN];
+        raw[..9].copy_from_slice(&[0xa0, 0x02, 0x11, 0x02, b'H', 0, 0, 0, b'i']);
+        let part = Frame::decode(&raw).unwrap();
+        assert_eq!(part.data, [b'H', 0, 0, 0, b'i', 0, 0, 0]);
+        assert_eq!(part.encode_answer().unwrap(), raw);
+
+        raw[3] = 16;
+        assert_eq!(Frame::decode(&raw), Err(FrameError::DataTooLong(64)));
+
+        // The ack for the same part of a set counts bytes.
+        let mut raw = [0u8; FRAME_LEN];
+        raw[..6].copy_from_slice(&[0x20, 0x02, 0x11, 0x02, 0xec, 0xac]);
+        assert!(Frame::decode(&raw).unwrap().is_ack());
+    }
 
     #[test]
     fn get_request_encodes_header_and_zero_padding() {

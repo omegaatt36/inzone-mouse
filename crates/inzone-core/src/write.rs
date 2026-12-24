@@ -6,7 +6,7 @@
 
 use thiserror::Error;
 
-use crate::frame::{Frame, Packet, SetIndex};
+use crate::frame::{Frame, Packet, SetIndex, NAME_SLOT_LEN};
 use crate::read::{ButtonMode, KeyAction, Led, ProfileFunction};
 use crate::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
 
@@ -84,9 +84,9 @@ pub fn profile_name(slot: ProfileSlot, name: &str) -> Result<Vec<Frame>, EncodeE
         vec![chars.len() as u8],
     )];
     for (i, chunk) in chars.chunks(PROFILE_NAME_CHUNK_CHARS).enumerate() {
-        let mut data = Vec::with_capacity(chunk.len() * 4);
+        let mut data = Vec::with_capacity(chunk.len() * NAME_SLOT_LEN);
         for c in chunk {
-            let mut slot_bytes = [0u8; 4];
+            let mut slot_bytes = [0u8; NAME_SLOT_LEN];
             c.encode_utf8(&mut slot_bytes);
             data.extend(slot_bytes);
         }
