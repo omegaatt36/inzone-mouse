@@ -33,6 +33,7 @@ use inzone_core::write::{self, MAX_PROFILE_NAME_CHARS};
 use inzone_transport::AnyMouse;
 
 use crate::device::{self, DeviceEvent, DeviceHandle, Outcome};
+use crate::draft::{ProfileDraft, ProfileMeta};
 use crate::keys;
 use crate::model::{self, ActionKind, Snapshot, BUTTON_LABELS};
 use crate::picture::{self, Look, MouseAngle, StageLayout};
@@ -76,7 +77,6 @@ impl SelectItem for KeyOption {
 const WIDE: (f32, f32) = (1120., 640.);
 const CONTROL_HEIGHT: f32 = 32.;
 const MUTE_MEDIA_USAGE: u16 = 0xe2;
-const MAX_UNDO_HISTORY: usize = 64;
 
 /// The colours of one button's entry in the picture or the list.
 struct Entry {
@@ -84,28 +84,6 @@ struct Entry {
     border: Hsla,
     text: Hsla,
     label: Hsla,
-}
-
-/// The user's unapplied changes to one profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Edit {
-    /// What the mouse held when the changes were made on top of it.
-    base: ProfileSettings,
-    edited: ProfileSettings,
-}
-
-/// Unapplied changes to a profile's name and enabled flag.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProfileMeta {
-    name: String,
-    enabled: bool,
-}
-
-/// Snapshot of one profile's unapplied state for per-profile undo/redo.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DraftState {
-    edit: Option<Edit>,
-    meta: Option<ProfileMeta>,
 }
 
 /// A write or close action that waits for the user to confirm.
@@ -127,16 +105,19 @@ struct Pending {
     has_settings: bool,
 }
 
+/// What the mouse holds once a write of the user's changes has gone through.
+struct Applied {
+    settings: Option<ProfileSettings>,
+    meta_sent: bool,
+}
+
 pub struct SettingsView {
     device: DeviceHandle,
     source_label: SharedString,
     snapshot: Option<Snapshot>,
     /// Unapplied changes, one entry per profile, so that looking at another
     /// profile does not lose them.
-    edits: [Option<Edit>; 4],
-    meta_edits: [Option<ProfileMeta>; 4],
-    undo_stacks: [Vec<DraftState>; 4],
-    redo_stacks: [Vec<DraftState>; 4],
+    drafts: [ProfileDraft; 4],
     save_after_apply: bool,
     busy: bool,
     error: Option<String>,
@@ -317,10 +298,7 @@ impl SettingsView {
             device,
             source_label,
             snapshot: None,
-            edits: [None; 4],
-            meta_edits: [None, None, None, None],
-            undo_stacks: std::array::from_fn(|_| Vec::new()),
-            redo_stacks: std::array::from_fn(|_| Vec::new()),
+            drafts: Default::default(),
             save_after_apply: true,
             busy: false,
             error: None,
@@ -449,7 +427,11 @@ impl SettingsView {
     /// What the window shows: the mouse's settings with the user's changes.
     fn draft(&self) -> Option<ProfileSettings> {
         let settings = self.settings()?;
-        Some(self.edits[self.edit_index()?].map_or(settings, |e| e.edited))
+        Some(
+            self.drafts[self.edit_index()?]
+                .settings()
+                .unwrap_or(settings),
+        )
     }
 
     fn base_meta(&self) -> Option<ProfileMeta> {
@@ -465,75 +447,38 @@ impl SettingsView {
     fn draft_meta(&self) -> Option<ProfileMeta> {
         let base = self.base_meta()?;
         let i = self.edit_index()?;
-        Some(self.meta_edits[i].clone().unwrap_or(base))
+        Some(self.drafts[i].meta().cloned().unwrap_or(base))
     }
 
     fn profile_dirty(&self, i: usize) -> bool {
-        self.edits[i].is_some() || self.meta_edits[i].is_some()
+        self.drafts[i].is_dirty()
     }
 
     fn any_profile_dirty(&self) -> bool {
         (0..4).any(|i| self.profile_dirty(i))
     }
 
-    fn push_undo(&mut self, i: usize) {
-        let state = DraftState {
-            edit: self.edits[i],
-            meta: self.meta_edits[i].clone(),
-        };
-        let stack = &mut self.undo_stacks[i];
-        if stack.len() >= MAX_UNDO_HISTORY {
-            stack.remove(0);
-        }
-        stack.push(state);
-        self.redo_stacks[i].clear();
-    }
-
     fn can_undo(&self) -> bool {
-        self.edit_index()
-            .is_some_and(|i| !self.undo_stacks[i].is_empty())
+        self.edit_index().is_some_and(|i| self.drafts[i].can_undo())
     }
 
     fn can_redo(&self) -> bool {
-        self.edit_index()
-            .is_some_and(|i| !self.redo_stacks[i].is_empty())
+        self.edit_index().is_some_and(|i| self.drafts[i].can_redo())
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.edit_index() else {
-            return;
-        };
-        let Some(prev) = self.undo_stacks[i].pop() else {
-            return;
-        };
-        self.redo_stacks[i].push(DraftState {
-            edit: self.edits[i],
-            meta: self.meta_edits[i].clone(),
-        });
-        self.edits[i] = prev.edit;
-        self.meta_edits[i] = prev.meta;
-        self.last_outcome = None;
-        self.confirm = None;
-        self.copied_undo = false;
-        self.copied_preview = false;
-        self.stop_recording();
-        self.sync_controls(window, cx);
-        cx.notify();
+        if self.edit_index().is_some_and(|i| self.drafts[i].undo()) {
+            self.after_history_step(window, cx);
+        }
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.edit_index() else {
-            return;
-        };
-        let Some(next) = self.redo_stacks[i].pop() else {
-            return;
-        };
-        self.undo_stacks[i].push(DraftState {
-            edit: self.edits[i],
-            meta: self.meta_edits[i].clone(),
-        });
-        self.edits[i] = next.edit;
-        self.meta_edits[i] = next.meta;
+        if self.edit_index().is_some_and(|i| self.drafts[i].redo()) {
+            self.after_history_step(window, cx);
+        }
+    }
+
+    fn after_history_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.last_outcome = None;
         self.confirm = None;
         self.copied_undo = false;
@@ -621,14 +566,9 @@ impl SettingsView {
         let (Some(i), Some(base)) = (self.edit_index(), self.base_meta()) else {
             return;
         };
-        let before = self.meta_edits[i].clone().unwrap_or_else(|| base.clone());
-        let mut after = before.clone();
-        f(&mut after);
-        if after == before {
+        if !self.drafts[i].edit_meta(base, f) {
             return;
         }
-        self.push_undo(i);
-        self.meta_edits[i] = (after != base).then_some(after);
         self.last_outcome = None;
         self.copied_undo = false;
         self.copied_preview = false;
@@ -671,15 +611,8 @@ impl SettingsView {
         let (Some(i), Some(fresh)) = (self.edit_index(), self.settings()) else {
             return;
         };
-        self.edits[i] = self.edits[i]
-            .map(|e| Edit {
-                base: fresh,
-                edited: e.base.rebase(&e.edited, &fresh),
-            })
-            .filter(|e| e.edited != e.base);
-        if let Some(base) = self.base_meta() {
-            self.meta_edits[i] = self.meta_edits[i].take().filter(|m| *m != base);
-        }
+        let meta = self.base_meta();
+        self.drafts[i].rebase(&fresh, meta.as_ref());
     }
 
     fn open_profile(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
@@ -731,14 +664,9 @@ impl SettingsView {
         let (Some(i), Some(base)) = (self.edit_index(), self.settings()) else {
             return;
         };
-        let before = self.edits[i].unwrap_or(Edit { base, edited: base });
-        let mut after = before;
-        f(&mut after.edited);
-        if after == before {
+        if !self.drafts[i].edit_settings(base, f) {
             return;
         }
-        self.push_undo(i);
-        self.edits[i] = (after.edited != after.base).then_some(after);
         self.last_outcome = None;
         self.copied_undo = false;
         self.copied_preview = false;
@@ -754,10 +682,7 @@ impl SettingsView {
 
     pub fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.edit_index() {
-            self.edits[i] = None;
-            self.meta_edits[i] = None;
-            self.undo_stacks[i].clear();
-            self.redo_stacks[i].clear();
+            self.drafts[i].discard();
         }
         self.last_outcome = None;
         self.confirm = None;
@@ -946,15 +871,13 @@ impl SettingsView {
             }
         };
         let save = self.save_after_apply && has_settings;
-        let clear_meta = self.meta_edits[usize::from(slot.get()) - 1].is_some();
-        self.run_write(
-            slot,
-            has_settings.then(|| self.draft()).flatten(),
-            clear_meta,
-            window,
-            cx,
-            move |d, allowed| device::apply(d, allowed, slot, &frames, enable, save),
-        );
+        let applied = Applied {
+            settings: has_settings.then(|| self.draft()).flatten(),
+            meta_sent: self.drafts[usize::from(slot.get()) - 1].meta().is_some(),
+        };
+        self.run_write(slot, Some(applied), window, cx, move |d, allowed| {
+            device::apply(d, allowed, slot, &frames, enable, save)
+        });
     }
 
     /// Makes the profile on show the one in use. What counts for the left
@@ -966,7 +889,7 @@ impl SettingsView {
     }
 
     fn send_activate(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_write(slot, None, false, window, cx, move |d, allowed| {
+        self.run_write(slot, None, window, cx, move |d, allowed| {
             device::activate(d, allowed, slot)
         });
     }
@@ -976,8 +899,7 @@ impl SettingsView {
     fn run_write(
         &mut self,
         slot: ProfileSlot,
-        applied: Option<ProfileSettings>,
-        clear_meta: bool,
+        applied: Option<Applied>,
         window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&AnyMouse, bool) -> anyhow::Result<Outcome> + Send + 'static,
@@ -996,19 +918,13 @@ impl SettingsView {
                         view.last_outcome = Some(outcome);
                         view.error = None;
                         if sent {
-                            let idx = usize::from(slot.get()) - 1;
                             // What was sent is no longer a change, so the
                             // read below shows what the mouse made of it, not
-                            // what we asked for. Edits made since stay.
-                            let edit = &mut view.edits[idx];
-                            if let (Some(edit), Some(applied)) = (edit.as_mut(), applied) {
-                                edit.base = applied;
+                            // what we asked for.
+                            if let Some(applied) = applied {
+                                view.drafts[usize::from(slot.get()) - 1]
+                                    .applied(applied.settings, applied.meta_sent);
                             }
-                            if clear_meta {
-                                view.meta_edits[idx] = None;
-                            }
-                            view.undo_stacks[idx].clear();
-                            view.redo_stacks[idx].clear();
                             view.load(Some(slot), window, cx);
                         }
                     }
@@ -1246,7 +1162,7 @@ impl SettingsView {
         let tabs = snap.profiles.iter().enumerate().map(|(i, p)| {
             let n = p.slot.get();
             let slot = p.slot;
-            let meta = self.meta_edits[i].as_ref();
+            let meta = self.drafts[i].meta();
             let shown_name = meta.map_or(p.name.as_str(), |m| m.name.as_str());
             let shown_enabled = meta.map_or(p.enabled, |m| m.enabled);
             let mut label = if shown_name.is_empty() {
@@ -2198,11 +2114,7 @@ impl SettingsView {
             .profiles
             .iter()
             .enumerate()
-            .filter(|(i, p)| {
-                self.meta_edits[*i]
-                    .as_ref()
-                    .map_or(p.enabled, |m| m.enabled)
-            })
+            .filter(|(i, p)| self.drafts[*i].meta().map_or(p.enabled, |m| m.enabled))
             .count();
         let lock_disable = meta.enabled && (is_active || enabled_count <= 1);
         let name_changed = base.name != meta.name;
@@ -3833,7 +3745,7 @@ mod tests {
         read(cx, &view, |v| {
             assert_eq!(v.draft().unwrap().function.dpi.get(), 1600);
             assert!(!v.dirty());
-            assert!(v.edits[0].is_some());
+            assert!(v.profile_dirty(0));
         });
         click(cx, window, ("profile", 0usize));
         click(cx, window, "reload");
@@ -4265,6 +4177,19 @@ mod tests {
         read(cx, &view, |v| {
             assert_eq!(v.error, None);
             assert_eq!(v.draft().unwrap().function.dpi.get(), 3200);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn making_a_profile_active_keeps_the_way_back(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        click(cx, window, ("profile", 1usize));
+        click(cx, window, ("dpi-preset", 3usize)); // 3200
+        click(cx, window, "activate");
+        click(cx, window, "undo");
+        read(cx, &view, |v| {
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 1600);
+            assert!(!v.dirty());
         });
     }
 
