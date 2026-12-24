@@ -150,8 +150,9 @@ pub struct SettingsView {
     key_select: Entity<SelectState<SearchableVec<KeyOption>>>,
     manual_shortcut: bool,
     show_right_modifiers: bool,
-    manual_modifiers: u8,
-    manual_usage: u8,
+    /// Modifiers ticked in the picker before a key was chosen. A shortcut
+    /// needs its key, so until then they are no change.
+    loose_modifiers: u8,
     show_change_details: bool,
     copied_undo: bool,
     copied_preview: bool,
@@ -281,16 +282,8 @@ impl SettingsView {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(usage)) = event {
-                    this.manual_usage = *usage;
-                    let button = this.button;
-                    let modifiers = this.manual_modifiers;
-                    let usage = *usage;
-                    this.edit(cx, |d| {
-                        d.set_button(
-                            button,
-                            ButtonChoice::Remap(KeyAction::Keyboard { modifiers, usage }),
-                        )
-                    });
+                    let (modifiers, _) = this.manual_pick();
+                    this.set_shortcut(modifiers, *usage, cx);
                 }
             }),
             cx.subscribe(
@@ -342,8 +335,7 @@ impl SettingsView {
             key_select,
             manual_shortcut: false,
             show_right_modifiers: false,
-            manual_modifiers: 0,
-            manual_usage: 0x04,
+            loose_modifiers: 0,
             show_change_details: false,
             copied_undo: false,
             copied_preview: false,
@@ -649,6 +641,7 @@ impl SettingsView {
     fn open_profile(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
         self.last_outcome = None;
         self.confirm = None;
+        self.loose_modifiers = 0;
         self.stop_recording();
         self.load(Some(slot), window, cx);
     }
@@ -679,13 +672,14 @@ impl SettingsView {
             let current = draft.button(self.button);
             self.kind = ActionKind::of(current);
             if let ButtonChoice::Remap(KeyAction::Keyboard { modifiers, usage }) = current {
-                self.manual_modifiers = modifiers;
-                self.manual_usage = usage;
                 if modifiers & 0xf0 != 0 {
                     self.show_right_modifiers = true;
                 }
                 self.key_select
                     .update(cx, |s, cx| s.set_selected_value(&usage, window, cx));
+            } else {
+                self.key_select
+                    .update(cx, |s, cx| s.set_selected_index(None, window, cx));
             }
         }
         self.syncing_controls = false;
@@ -742,20 +736,49 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// The modifiers and the key that the manual picker shows: the shortcut of
+    /// the selected button, or what has been ticked towards one.
+    fn manual_pick(&self) -> (u8, Option<u8>) {
+        match self.draft().map(|d| d.button(self.button)) {
+            Some(ButtonChoice::Remap(KeyAction::Keyboard { modifiers, usage })) => {
+                (modifiers, Some(usage))
+            }
+            _ => (self.loose_modifiers, None),
+        }
+    }
+
+    fn set_shortcut(&mut self, modifiers: u8, usage: u8, cx: &mut Context<Self>) {
+        let button = self.button;
+        self.loose_modifiers = 0;
+        self.edit(cx, |d| {
+            d.set_button(
+                button,
+                ButtonChoice::Remap(KeyAction::Keyboard { modifiers, usage }),
+            )
+        });
+    }
+
     fn select_button(&mut self, button: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.button = button;
+        self.loose_modifiers = 0;
         self.stop_recording();
         self.sync_controls(window, cx);
         cx.notify();
     }
 
-    fn pick_kind(&mut self, kind: ActionKind, _window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_kind(&mut self, kind: ActionKind, window: &mut Window, cx: &mut Context<Self>) {
         let button = self.button;
         self.stop_recording();
         self.kind = kind;
         match kind {
-            ActionKind::Default => self.edit(cx, |d| d.set_button(button, ButtonChoice::Default)),
-            ActionKind::Off => self.edit(cx, |d| d.set_button(button, ButtonChoice::Off)),
+            ActionKind::Default => {
+                self.edit(cx, |d| d.set_button(button, ButtonChoice::Default));
+                self.sync_controls(window, cx);
+            }
+            ActionKind::Off => {
+                self.edit(cx, |d| d.set_button(button, ButtonChoice::Off));
+                self.sync_controls(window, cx);
+            }
             // Wait for the user to click "Record a shortcut" so selecting this
             // tab from the keyboard never traps focus.
             ActionKind::Keyboard | ActionKind::Mouse | ActionKind::Media => {}
@@ -771,9 +794,9 @@ impl SettingsView {
         // it again.
         window.focus(&self.focus, cx);
         let view = cx.weak_entity();
-        self.recorder = Some(cx.intercept_keystrokes(move |event, _, cx| {
+        self.recorder = Some(cx.intercept_keystrokes(move |event, window, cx| {
             cx.stop_propagation();
-            view.update(cx, |view, cx| view.record(&event.keystroke, cx))
+            view.update(cx, |view, cx| view.record(&event.keystroke, window, cx))
                 .ok();
         }));
         cx.notify();
@@ -784,7 +807,7 @@ impl SettingsView {
         self.record_error = None;
     }
 
-    fn record(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+    fn record(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         if self.recorder.is_none() || keys::is_bare_modifier(keystroke) {
             return;
         }
@@ -799,6 +822,7 @@ impl SettingsView {
                 let button = self.button;
                 self.stop_recording();
                 self.edit(cx, |d| d.set_button(button, ButtonChoice::Remap(action)));
+                self.sync_controls(window, cx);
             }
             None => {
                 self.record_error = Some(format!(
@@ -1885,8 +1909,9 @@ impl SettingsView {
                                     let (bg, border, text) = picked(pending, &c);
                                     b.bg(bg).border_color(border).text_color(text)
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.edit(cx, |d| d.set_button(button, choice));
+                                    this.sync_controls(window, cx);
                                     cx.notify();
                                 }))
                         }),
@@ -2046,26 +2071,24 @@ impl SettingsView {
             }));
         let manual_panel = self.manual_shortcut.then(|| {
             let mods = keys::modifier_choices();
+            let (picked, _) = self.manual_pick();
             let make_mod = |id: (&'static str, usize), bit: u8, name: String| {
-                let checked = self.manual_modifiers & bit != 0;
+                let checked = picked & bit != 0;
                 Checkbox::new(id)
                     .label(name)
                     .checked(checked)
                     .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                        if *on {
-                            this.manual_modifiers |= bit;
+                        let (modifiers, usage) = this.manual_pick();
+                        let modifiers = if *on {
+                            modifiers | bit
                         } else {
-                            this.manual_modifiers &= !bit;
+                            modifiers & !bit
+                        };
+                        match usage {
+                            Some(usage) => this.set_shortcut(modifiers, usage, cx),
+                            None => this.loose_modifiers = modifiers,
                         }
-                        let button = this.button;
-                        let modifiers = this.manual_modifiers;
-                        let usage = this.manual_usage;
-                        this.edit(cx, |d| {
-                            d.set_button(
-                                button,
-                                ButtonChoice::Remap(KeyAction::Keyboard { modifiers, usage }),
-                            )
-                        });
+                        cx.notify();
                     }))
             };
             let left_mods = mods[..4]
@@ -4183,6 +4206,40 @@ mod tests {
             assert_eq!(theme::current_choice(cx), theme::Choice::Dark);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_manual_picker_starts_empty_on_another_button(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, false);
+        let shortcut =
+            |modifiers, usage| ButtonChoice::Remap(KeyAction::Keyboard { modifiers, usage });
+        let on_button =
+            |cx: &mut TestAppContext, i: usize| read(cx, &view, |v| v.draft().unwrap().button(i));
+        click(cx, window, ("button", 4usize));
+        click(cx, window, ("kind", 4usize));
+        click(cx, window, "shortcut-manual-toggle");
+
+        // A modifier without a key is no shortcut yet.
+        click(cx, window, ("mod", 0usize));
+        assert_eq!(on_button(cx, 4), ButtonChoice::Default);
+
+        // The picker goes on from a recorded shortcut.
+        click(cx, window, "record");
+        press(cx, window, "shift-c");
+        click(cx, window, ("mod", 2usize));
+        assert_eq!(on_button(cx, 4), shortcut(keys::SHIFT | keys::ALT, 0x06));
+
+        // None of it follows to a button without a shortcut.
+        click(cx, window, ("button", 3usize));
+        click(cx, window, ("kind", 4usize));
+        click(cx, window, ("mod", 0usize));
+        assert_eq!(on_button(cx, 3), ButtonChoice::Default);
+        read(cx, &view, |v| {
+            assert_eq!(v.manual_pick(), (keys::CTRL, None))
+        });
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.key_select.read(cx).selected_value(), None)
+        });
     }
 
     #[gpui_kit::test]
