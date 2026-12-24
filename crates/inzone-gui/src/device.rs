@@ -10,6 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
+use inzone_backup::{Kept, Store};
+use inzone_core::backup::Backup;
 use inzone_core::frame::{Frame, GetIndex};
 use inzone_core::ids::Link;
 use inzone_core::read::{self, Notification};
@@ -251,6 +253,50 @@ pub enum Outcome {
     },
     /// Sent and acknowledged.
     Sent { frames: usize, saved: bool },
+    /// A backup was sent and acknowledged. `left` is how many frames it would
+    /// still take, going by what the mouse reports now.
+    Restored { left: usize },
+}
+
+/// Runs `write` after keeping a backup of the mouse, which is returned too.
+/// Without a backup nothing is written. With writes locked `write` sends
+/// nothing, so there is nothing to back up.
+pub fn backed_up(
+    device: &AnyMouse,
+    writes_allowed: bool,
+    store: &Store,
+    write: impl FnOnce(&AnyMouse, bool) -> Result<Outcome>,
+) -> Result<(Outcome, Option<Kept>)> {
+    let kept = if writes_allowed {
+        let kept = device
+            .back_up()
+            .map_err(anyhow::Error::from)
+            .and_then(|backup| Ok(store.keep(&backup)?))
+            .context("No backup could be made, so nothing was sent")?;
+        Some(kept)
+    } else {
+        None
+    };
+    let mut outcome = write(device, writes_allowed);
+    if kept.is_some() {
+        outcome = outcome.context("Not all of it was sent. Backups has the mouse as it was before");
+    }
+    Ok((outcome?, kept))
+}
+
+/// Puts all four profiles back to how `backup` has them, sending only what
+/// differs, or describes the frames when writes are locked.
+pub fn restore(device: &AnyMouse, writes_allowed: bool, backup: &Backup) -> Result<Outcome> {
+    let frames = backup.frames_from(Some(&device.back_up()?))?;
+    if !writes_allowed {
+        return Ok(Outcome::Preview {
+            frames: frames.iter().map(Frame::to_hex).collect::<Result<_, _>>()?,
+            then_save: false,
+        });
+    }
+    device.set(&frames)?;
+    let left = backup.frames_from(Some(&device.back_up()?))?.len();
+    Ok(Outcome::Restored { left })
 }
 
 /// Sends `frames`, then turns the profile on or off if `enable` says so, and,
@@ -361,6 +407,55 @@ mod tests {
         );
         let snap = device.read(move |d| read_snapshot(d, Some(slot))).unwrap();
         assert_eq!(snap.settings.unwrap().function.dpi.get(), 2400);
+    }
+
+    #[test]
+    fn a_write_can_be_restored_from_the_backup_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let device = fake(true);
+        let slot = ProfileSlot::new(2).unwrap();
+        let before = device.read(|d| Ok(d.back_up()?)).unwrap();
+        let (outcome, kept) = device
+            .write(move |d| backed_up(d, true, &store, |d, allowed| activate(d, allowed, slot)))
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Sent { .. }));
+        let kept = kept.expect("a backup");
+        assert_eq!(kept.backup, before);
+
+        let outcome = device.write(move |d| restore(d, true, &kept.backup));
+        assert_eq!(outcome.unwrap(), Outcome::Restored { left: 0 });
+        assert_eq!(device.read(|d| Ok(d.back_up()?)).unwrap(), before);
+    }
+
+    #[test]
+    fn nothing_is_written_when_the_backup_fails() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(file.path().join("sub"));
+        let device = fake(true);
+        let slot = ProfileSlot::new(2).unwrap();
+        let err = device
+            .write(move |d| backed_up(d, true, &store, |d, allowed| activate(d, allowed, slot)))
+            .unwrap_err();
+        assert!(err.to_string().contains("nothing was sent"), "{err}");
+        let snap = device.read(|d| read_snapshot(d, None)).unwrap();
+        assert_eq!(snap.slot.get(), 1);
+    }
+
+    #[test]
+    fn a_locked_write_makes_no_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let device = fake(false);
+        let slot = ProfileSlot::new(2).unwrap();
+        let (_, kept) = device
+            .write({
+                let store = store.clone();
+                move |d| backed_up(d, false, &store, |d, allowed| activate(d, allowed, slot))
+            })
+            .unwrap();
+        assert_eq!(kept, None);
+        assert!(store.list().unwrap().kept.is_empty());
     }
 
     #[test]

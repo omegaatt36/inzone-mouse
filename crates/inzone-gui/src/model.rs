@@ -1,6 +1,7 @@
 //! What the window shows and edits, kept free of GPUI so it can be tested
 //! without a display.
 
+use inzone_core::backup::Backup;
 use inzone_core::ids::Link;
 use inzone_core::profile::{ButtonChoice, ProfileSettings};
 use inzone_core::read::{BatteryLevel, DeviceInfo, KeyAction, Led, BUTTONS};
@@ -185,6 +186,43 @@ pub fn changes(base: &ProfileSettings, edited: &ProfileSettings) -> Vec<Change> 
     push("Status LED", led(&a.led), led(&b.led));
     for (i, what) in BUTTON_LABELS.into_iter().enumerate() {
         push(what, describe(base.button(i)), describe(edited.button(i)));
+    }
+    out
+}
+
+/// What restoring `backup` would change on a mouse that holds `now`, by
+/// profile. The last entry, under no profile, is which one is in use.
+pub fn backup_changes(now: &Backup, backup: &Backup) -> Vec<(Option<ProfileSlot>, Vec<Change>)> {
+    let mut out = Vec::new();
+    for ((slot, held), wanted) in ProfileSlot::all().zip(&now.profiles).zip(&backup.profiles) {
+        let mut found = match (held.settings(), wanted.settings()) {
+            (Ok(held), Ok(wanted)) => changes(&held, &wanted),
+            // What the mouse holds makes no sense, so all of it is sent.
+            _ => vec![Change {
+                what: "All settings",
+                from: "unreadable".to_owned(),
+                to: "as in the backup".to_owned(),
+            }],
+        };
+        found.extend(meta_changes(
+            &held.name,
+            held.enabled,
+            &wanted.name,
+            wanted.enabled,
+        ));
+        if !found.is_empty() {
+            out.push((Some(slot), found));
+        }
+    }
+    if now.active != backup.active {
+        out.push((
+            None,
+            vec![Change {
+                what: "Profile in use",
+                from: now.active.get().to_string(),
+                to: backup.active.get().to_string(),
+            }],
+        ));
     }
     out
 }

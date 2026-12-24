@@ -3831,10 +3831,12 @@ dependencies = [
  "clap",
  "gpui-kit",
  "image",
+ "inzone-backup",
  "inzone-core",
  "inzone-hid",
  "inzone-picture",
  "inzone-transport",
+ "tempfile",
 ]
 
 [[package]]
