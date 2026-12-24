@@ -18,6 +18,7 @@ use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use inzone_core::backup::{Backup, SavedProfile};
 use inzone_core::capture;
 use inzone_core::frame::{Frame, FrameError, GetIndex, RejectedField, FRAME_LEN};
 use inzone_core::ids::Link;
@@ -423,6 +424,27 @@ impl<P: Port> Mouse<P> {
         )?)
     }
 
+    /// Reads everything that a restore can put back.
+    pub fn back_up(&self) -> Result<Backup, TransportError> {
+        let info = read::device_info(&self.get(GetIndex::DeviceInformation, 0)?)?;
+        let enabled = read::profile_enable(&self.get(GetIndex::ProfileEnable, 0)?)?;
+        let mut profiles = Vec::new();
+        for (slot, enabled) in ProfileSlot::all().zip(enabled) {
+            let p = slot.get();
+            profiles.push(SavedProfile {
+                name: self.profile_name(p)?,
+                enabled,
+                function: self.get(GetIndex::ProfileFunction, p)?,
+                button_types: self.get(GetIndex::ButtonsType, p)?,
+                button_targets: self.get(GetIndex::ButtonsRedefinedKey, p)?,
+            });
+        }
+        Ok(Backup {
+            active: ProfileSlot::new(u32::from(info.current_profile)).map_err(DecodeError::from)?,
+            profiles: profiles.try_into().expect("one for each slot"),
+        })
+    }
+
     /// Reads a profile name. The first answer (part 0) holds the length in
     /// characters; the name follows in parts 1.. of up to 15 characters each.
     pub fn profile_name(&self, profile: u8) -> Result<String, TransportError> {
@@ -446,6 +468,7 @@ impl<P: Port> Mouse<P> {
 #[cfg(test)]
 mod tests {
     use inzone_core::frame::GetIndex;
+    use inzone_core::profile::ButtonChoice;
     use inzone_core::read::{self, BatteryLevel, Model};
 
     use super::*;
@@ -458,6 +481,51 @@ mod tests {
         assert_eq!(info.pid, inzone_core::ids::PID_DONGLE);
         assert_eq!(info.firmware.to_string(), "1.2.3.4");
         assert_eq!(info.model, Model::Standard);
+    }
+
+    #[test]
+    fn a_restore_undoes_every_kind_of_write() {
+        let mouse = FakeMouse::mouse(Link::Wired).allow_writes();
+        let before = mouse.back_up().unwrap();
+
+        let slot = ProfileSlot::new(3).unwrap();
+        let mut settings = mouse.settings(slot).unwrap();
+        settings.function.led.red = 7;
+        settings.function.motion_sync = false;
+        settings.set_button(0, ButtonChoice::Off);
+        settings.set_button(4, ButtonChoice::Remap(KeyAction::Media(0xcd)));
+        mouse.set(&settings.all_frames(slot).unwrap()).unwrap();
+        mouse
+            .set(&write::profile_name(slot, "changed").unwrap())
+            .unwrap();
+        mouse.set(&[write::active_profile(slot)]).unwrap();
+        let first = ProfileSlot::new(1).unwrap();
+        let off = mouse.profile_enable_frame(first, false).unwrap();
+        mouse.set(&[off]).unwrap();
+
+        let changed = mouse.back_up().unwrap();
+        assert_ne!(changed, before);
+        mouse
+            .set(&before.frames_from(Some(&changed)).unwrap())
+            .unwrap();
+        assert_eq!(mouse.back_up().unwrap(), before);
+        assert_eq!(mouse.port().state().saved, [3]);
+    }
+
+    #[test]
+    fn a_restore_needs_no_knowledge_of_what_the_mouse_holds() {
+        let before = FakeMouse::mouse(Link::Wired).back_up().unwrap();
+        let mut state = FakeState::new(Link::Wired);
+        for p in &mut state.profiles {
+            p.function[3] = 99;
+            p.button_modes = [0; 5];
+            p.name = "x".into();
+        }
+        state.active_profile = 4;
+        state.profile_enable = 0b1000;
+        let mouse = FakeMouse::mouse_with(state).allow_writes();
+        mouse.set(&before.frames_from(None).unwrap()).unwrap();
+        assert_eq!(mouse.back_up().unwrap(), before);
     }
 
     #[test]

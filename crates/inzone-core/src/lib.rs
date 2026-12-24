@@ -4,6 +4,7 @@
 //! code that turns them into report bytes and back, so every rule here can be
 //! unit tested without a device. See `docs/protocol.md` for the wire format.
 
+pub mod backup;
 pub mod capture;
 pub mod frame;
 pub mod ids;
