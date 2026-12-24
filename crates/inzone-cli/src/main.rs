@@ -390,16 +390,7 @@ fn set(
         }
         SetWhat::ProfileName { name } => write::profile_name(slot, name)?,
         SetWhat::ProfileEnable { state } => {
-            let dev = read::device_info(&mouse.get(GetIndex::DeviceInformation, 0)?)?;
-            let mut enabled = read::profile_enable(&mouse.get(GetIndex::ProfileEnable, 0)?)?;
-            if !state.is_on() && dev.current_profile == slot.get() {
-                bail!("cannot disable the active profile {}", slot.get());
-            }
-            enabled[usize::from(slot.get() - 1)] = state.is_on();
-            if !enabled.iter().any(|&on| on) {
-                bail!("cannot disable the last enabled profile");
-            }
-            vec![write::profile_enable(enabled)]
+            vec![mouse.profile_enable_frame(slot, state.is_on())?]
         }
         SetWhat::ActiveProfile { .. } => unreachable!("handled above"),
     };

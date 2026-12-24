@@ -23,6 +23,7 @@ use gpui_kit::{
     FocusHandle, Focusable as _, Hsla, KeyDownEvent, Keystroke, MouseButton, NavigationDirection,
     Pixels, Rgba, Role, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
 };
+use inzone_core::frame::Frame;
 use inzone_core::ids::Link;
 use inzone_core::left_click;
 use inzone_core::profile::{ButtonChoice, ProfileSettings};
@@ -113,6 +114,17 @@ enum Risky {
     Apply,
     Activate(ProfileSlot),
     CloseWindow,
+}
+
+/// The shown profile's unapplied changes as requests to the mouse.
+struct Pending {
+    slot: ProfileSlot,
+    frames: Vec<Frame>,
+    /// Turn the profile on or off. Not a frame yet: one byte holds the flags
+    /// of all profiles, and only the mouse knows the others for sure.
+    enable: Option<bool>,
+    /// Whether `frames` change anything that a profile save stores.
+    has_settings: bool,
 }
 
 pub struct SettingsView {
@@ -825,9 +837,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Frames for the pending settings + profile metadata edits, plus whether
-    /// any profile function/button settings changed (controlling `--save`).
-    fn pending_all(&self) -> Result<(ProfileSlot, Vec<inzone_core::frame::Frame>, bool), String> {
+    fn pending_all(&self) -> Result<Pending, String> {
         let snap = self.snapshot.as_ref().ok_or("nothing loaded")?;
         let (Some(before), Some(after)) = (snap.settings, self.draft()) else {
             return Err("nothing loaded".into());
@@ -836,28 +846,21 @@ impl SettingsView {
             .frames_to(&after, snap.slot)
             .map_err(|e| e.to_string())?;
         let has_settings = !frames.is_empty();
+        let mut enable = None;
         if let (Some(base), Some(draft)) = (self.base_meta(), self.draft_meta()) {
             if base.name != draft.name {
                 frames.extend(
                     write::profile_name(snap.slot, &draft.name).map_err(|e| e.to_string())?,
                 );
             }
-            if base.enabled != draft.enabled {
-                let mut enabled = [true; 4];
-                for (i, p) in snap.profiles.iter().enumerate() {
-                    enabled[i] = if i == self.edit_index().unwrap_or(usize::MAX) {
-                        draft.enabled
-                    } else {
-                        self.meta_edits[i].as_ref().map_or(p.enabled, |m| m.enabled)
-                    };
-                }
-                if !enabled.iter().any(|&on| on) {
-                    return Err("cannot disable the last enabled profile".into());
-                }
-                frames.push(write::profile_enable(enabled));
-            }
+            enable = (base.enabled != draft.enabled).then_some(draft.enabled);
         }
-        Ok((snap.slot, frames, has_settings))
+        Ok(Pending {
+            slot: snap.slot,
+            frames,
+            enable,
+            has_settings,
+        })
     }
 
     fn pending_changes(&self) -> Vec<model::Change> {
@@ -878,7 +881,8 @@ impl SettingsView {
     }
 
     fn dirty(&self) -> bool {
-        matches!(self.pending_all(), Ok((_, frames, _)) if !frames.is_empty())
+        self.pending_all()
+            .is_ok_and(|p| !p.frames.is_empty() || p.enable.is_some())
     }
 
     /// Asks before `write` when `settings`, which it puts in use or into the
@@ -928,7 +932,12 @@ impl SettingsView {
     }
 
     fn send_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (slot, frames, has_settings) = match self.pending_all() {
+        let Pending {
+            slot,
+            frames,
+            enable,
+            has_settings,
+        } = match self.pending_all() {
             Ok(p) => p,
             Err(err) => {
                 self.error = Some(err);
@@ -944,7 +953,7 @@ impl SettingsView {
             clear_meta,
             window,
             cx,
-            move |d, allowed| device::apply(d, allowed, slot, &frames, save),
+            move |d, allowed| device::apply(d, allowed, slot, &frames, enable, save),
         );
     }
 
@@ -3740,6 +3749,40 @@ mod tests {
             assert_eq!(p.name, "Arena");
             assert!(!p.enabled);
             assert!(!v.dirty());
+        });
+    }
+
+    fn enabled_on_mouse(v: &SettingsView) -> Vec<bool> {
+        let snap = v.snapshot.as_ref().unwrap();
+        snap.profiles.iter().map(|p| p.enabled).collect()
+    }
+
+    #[gpui_kit::test]
+    fn applying_one_profile_leaves_the_enabled_draft_of_another(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        click(cx, window, ("profile", 1usize));
+        click(cx, window, "profile-enabled");
+        click(cx, window, ("profile", 2usize));
+        click(cx, window, "profile-enabled");
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            assert_eq!(enabled_on_mouse(v), [true, true, false, true]);
+            assert!(v.profile_dirty(1));
+            assert!(!v.profile_dirty(2));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_profile_made_active_is_not_disabled_by_an_older_draft(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        click(cx, window, ("profile", 1usize));
+        click(cx, window, "profile-enabled");
+        click(cx, window, "activate");
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            assert!(v.error.as_deref().unwrap().contains("active profile 2"));
+            assert_eq!(enabled_on_mouse(v), [true; 4]);
         });
     }
 

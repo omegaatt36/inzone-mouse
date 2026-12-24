@@ -253,23 +253,29 @@ pub enum Outcome {
     Sent { frames: usize, saved: bool },
 }
 
-/// Sends `frames` and, when `save` is set, the three-part save built from
-/// what the mouse reports afterwards, the same way `inzone set --save` does.
+/// Sends `frames`, then turns the profile on or off if `enable` says so, and,
+/// when `save` is set, sends the three-part save built from what the mouse
+/// reports afterwards, the same way `inzone set --save` does.
 /// With writes locked nothing is sent and the frames come back for display.
 pub fn apply(
     device: &AnyMouse,
     writes_allowed: bool,
     slot: ProfileSlot,
     frames: &[Frame],
+    enable: Option<bool>,
     save: bool,
 ) -> Result<Outcome> {
+    let mut frames = frames.to_vec();
+    if let Some(on) = enable {
+        frames.push(device.profile_enable_frame(slot, on)?);
+    }
     if !writes_allowed {
         return Ok(Outcome::Preview {
             frames: frames.iter().map(Frame::to_hex).collect::<Result<_, _>>()?,
             then_save: save,
         });
     }
-    device.set(frames)?;
+    device.set(&frames)?;
     let mut sent = frames.len();
     if save {
         let save_frames = device.save_frames(slot)?;
@@ -290,6 +296,7 @@ pub fn activate(device: &AnyMouse, writes_allowed: bool, slot: ProfileSlot) -> R
         writes_allowed,
         slot,
         &[write::active_profile(slot)],
+        None,
         false,
     )
 }
@@ -324,7 +331,7 @@ mod tests {
         let slot = ProfileSlot::new(2).unwrap();
         let frame = write::dpi(slot, Dpi::new(2400).unwrap());
         let outcome = device
-            .write(move |d| apply(d, false, slot, &[frame], true))
+            .write(move |d| apply(d, false, slot, &[frame], None, true))
             .unwrap();
         assert_eq!(
             outcome,
@@ -343,7 +350,7 @@ mod tests {
         let slot = ProfileSlot::new(2).unwrap();
         let frame = write::dpi(slot, Dpi::new(2400).unwrap());
         let outcome = device
-            .write(move |d| apply(d, true, slot, &[frame], true))
+            .write(move |d| apply(d, true, slot, &[frame], None, true))
             .unwrap();
         assert_eq!(
             outcome,
@@ -354,6 +361,19 @@ mod tests {
         );
         let snap = device.read(move |d| read_snapshot(d, Some(slot))).unwrap();
         assert_eq!(snap.settings.unwrap().function.dpi.get(), 2400);
+    }
+
+    #[test]
+    fn a_refused_disable_sends_nothing_else_either() {
+        let device = fake(true);
+        let slot = ProfileSlot::new(1).unwrap();
+        let frame = write::dpi(slot, Dpi::new(2400).unwrap());
+        let err = device
+            .write(move |d| apply(d, true, slot, &[frame], Some(false), false))
+            .unwrap_err();
+        assert!(err.to_string().contains("active profile"), "{err}");
+        let snap = device.read(move |d| read_snapshot(d, Some(slot))).unwrap();
+        assert_eq!(snap.settings.unwrap().function.dpi.get(), 800);
     }
 
     #[test]
@@ -440,7 +460,7 @@ mod tests {
         );
         let send = |dpi: u32| {
             let frame = write::dpi(slot, Dpi::new(dpi).unwrap());
-            device.write(move |d| apply(d, true, slot, &[frame], true))
+            device.write(move |d| apply(d, true, slot, &[frame], None, true))
         };
         send(2400).unwrap_err();
         assert_eq!(opened.load(Ordering::SeqCst), 1);
