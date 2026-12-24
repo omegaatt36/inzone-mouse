@@ -683,6 +683,29 @@ mod tests {
         ));
     }
 
+    /// The bytes are written by hand from `docs/protocol.md`, since the fake
+    /// shares the encoder with the code that reads its answers.
+    #[test]
+    fn a_name_is_read_from_the_bytes_the_doc_describes() {
+        struct Doc(RefCell<VecDeque<Vec<u8>>>);
+        impl Port for Doc {
+            fn write(&self, _: &[u8; FRAME_LEN]) -> Result<(), PortError> {
+                let mut head = vec![0; FRAME_LEN];
+                head[..5].copy_from_slice(&[0xa0, 0x02, 0x10, 1, 3]);
+                let mut part = vec![0; FRAME_LEN];
+                part[..13]
+                    .copy_from_slice(&[0xa0, 0x02, 0x11, 3, b'F', 0, 0, 0, b'P', 0, 0, 0, b'S']);
+                self.0.borrow_mut().extend([head, part]);
+                Ok(())
+            }
+            fn read(&self, _: Duration) -> Result<Option<Vec<u8>>, PortError> {
+                Ok(self.0.borrow_mut().pop_front())
+            }
+        }
+        let mouse = Mouse::new(Doc(RefCell::default()), "doc", None).with_send_gap(Duration::ZERO);
+        assert_eq!(mouse.profile_name(1).unwrap(), "FPS");
+    }
+
     #[test]
     fn profile_name_and_enable_round_trip() {
         use inzone_core::settings::ProfileSlot;

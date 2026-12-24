@@ -45,7 +45,7 @@ offset  size  field
 1       1     index      (which value, see tables below)
 2       1     packet     high nibble: profile 1..4, or 0 for device-wide
                          low nibble: part number in a multi-part message
-3       1     data_len   0..60
+3       1     data_len   0..60, in bytes except in parts of a profile name
 4       60    data       zero padded
 ```
 
@@ -143,7 +143,11 @@ The mouse answers one request with several input reports (Seen):
 
 - part 0: `data_len` 1, data[0] = name length in characters (max 64).
 - parts 1..5: up to 15 characters each; `data_len` counts characters and each
-  character sits in its own 4-byte slot as UTF-8, zero padded.
+  character sits in its own 4-byte slot as UTF-8, zero padded. A full part has
+  `data_len` 15, not 60.
+
+A set of the name has the same parts (Seen). The app sends nothing when the name
+was left empty (Seen), so whether the mouse takes an empty one is Unknown.
 
 ## Notifications (command `0x99`)
 
@@ -158,14 +162,14 @@ All Seen.
 
 ## Set commands (command `0x20`)
 
-`inzone set` and `inzone save` build these, except profile enable, profile
-name, dongle pairing and firmware update. Each answer is the `EC AC` ack.
+`inzone set` and `inzone save` build these, except dongle pairing and firmware
+update. Each answer is the `EC AC` ack.
 
 | index | name | data | Status |
 |---|---|---|---|
 | 0 | switch active profile | 1 byte, 1..4 (packet nibble 0) | Seen |
 | 1 | enable profiles | 1 byte bitmask | Seen |
-| 2 | profile name | part 0: length; parts 1..: 15 chars each, 4 bytes per char | Seen |
+| 2 | profile name | same parts as in the answer to get 2 | Seen |
 | 3 | lift-off | 1 byte | Seen |
 | 4 | dongle pairing | ? | Unknown: in the index table, never sent by the app |
 | 5 | LED | 4 bytes: brightness, R, G, B | Seen |

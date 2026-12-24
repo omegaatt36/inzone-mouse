@@ -56,6 +56,32 @@ fn single_settings() {
 }
 
 #[test]
+fn profile_enable() {
+    assert_bytes(
+        &write::profile_enable([true, false, true, false]),
+        "20 01 00 01 05",
+    );
+}
+
+/// The length byte of a part that holds characters counts characters.
+#[test]
+fn profile_name() {
+    let frames = write::profile_name(slot(2), "A日").unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_bytes(&frames[0], "20 02 20 01 02");
+    assert_bytes(&frames[1], "20 02 21 02 41 00 00 00 e6 97 a5");
+
+    let frames = write::profile_name(slot(1), "abcdefghijklmnop").unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_bytes(&frames[0], "20 02 10 01 10");
+    assert_eq!(
+        frames[1].encode().unwrap()[..5],
+        [0x20, 0x02, 0x11, 15, 0x61]
+    );
+    assert_bytes(&frames[2], "20 02 12 01 70");
+}
+
+#[test]
 fn buttons() {
     let set = |button, mode, target| write::button(slot(1), button, mode, target).unwrap();
     assert_bytes(

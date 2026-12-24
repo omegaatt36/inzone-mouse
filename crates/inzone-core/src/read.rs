@@ -6,7 +6,7 @@
 
 use thiserror::Error;
 
-use crate::frame::{Frame, NotifyIndex};
+use crate::frame::{Frame, NotifyIndex, NAME_SLOT_LEN};
 use crate::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, SettingError, PROFILE_COUNT};
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -338,11 +338,11 @@ pub fn notification(frame: &Frame) -> Result<Option<Notification>, DecodeError> 
     }))
 }
 
-/// Decodes one profile name chunk. `data_len` counts characters, and each
-/// character takes a 4-byte slot holding its UTF-8 bytes padded with zeros.
+/// Decodes one profile name chunk: a 4-byte slot for each character, holding
+/// its UTF-8 bytes padded with zeros.
 pub fn profile_name_chunk(data: &[u8]) -> Result<String, DecodeError> {
     let mut name = String::new();
-    for slot in data.chunks(4) {
+    for slot in data.chunks(NAME_SLOT_LEN) {
         let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
         let s = std::str::from_utf8(&slot[..end]).map_err(|_| DecodeError::Utf8)?;
         name.push_str(s);
