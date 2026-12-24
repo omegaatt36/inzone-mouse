@@ -3833,6 +3833,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "inzone-picture"
+version = "0.0.1"
+
+[[package]]
 name = "inzone-transport"
 version = "0.0.1"
 dependencies = [

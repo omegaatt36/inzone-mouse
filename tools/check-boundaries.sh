@@ -22,3 +22,13 @@ for crate in inzone-core inzone-transport; do
     fi
 done
 echo "inzone-core and inzone-transport are free of hidapi"
+
+# The painter takes numbers and returns pixels; anything it needs from a window
+# or a device belongs in inzone-gui.
+packages=$(cargo tree --locked -p inzone-picture -e normal,build,dev --prefix none --format '{p}')
+if [ "$(wc -l <<<"$packages")" -ne 1 ]; then
+    echo "inzone-picture has dependencies:" >&2
+    echo "$packages" >&2
+    exit 1
+fi
+echo "inzone-picture has no dependencies"
