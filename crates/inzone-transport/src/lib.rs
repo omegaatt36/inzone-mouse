@@ -99,6 +99,10 @@ pub enum TransportError {
     UnknownSet { command: u8, index: u8 },
     #[error("writes are locked; pass --allow-write to send set commands")]
     WritesLocked,
+    #[error("cannot disable the active profile {0}")]
+    DisableActive(u8),
+    #[error("cannot disable the last enabled profile")]
+    DisableLast,
     #[error("mouse answered a set with {0:02x?} instead of an ack")]
     NotAcked(Vec<u8>),
     #[error(transparent)]
@@ -386,6 +390,25 @@ impl<P: Port> Mouse<P> {
             modes,
             targets,
         })
+    }
+
+    /// The request that turns one profile on or off. One byte holds the flags
+    /// of all four, so the others are filled in with what the mouse reports now.
+    pub fn profile_enable_frame(
+        &self,
+        slot: ProfileSlot,
+        on: bool,
+    ) -> Result<Frame, TransportError> {
+        let info = read::device_info(&self.get(GetIndex::DeviceInformation, 0)?)?;
+        if !on && info.current_profile == slot.get() {
+            return Err(TransportError::DisableActive(slot.get()));
+        }
+        let mut enabled = read::profile_enable(&self.get(GetIndex::ProfileEnable, 0)?)?;
+        enabled[usize::from(slot.get() - 1)] = on;
+        if !enabled.contains(&true) {
+            return Err(TransportError::DisableLast);
+        }
+        Ok(write::profile_enable(enabled))
     }
 
     /// The requests that store a profile in onboard memory, built from what
@@ -680,6 +703,28 @@ mod tests {
         assert!(matches!(
             mouse.set(&[frame]),
             Err(TransportError::Rejected(RejectedField::Data))
+        ));
+    }
+
+    #[test]
+    fn turning_a_profile_off_keeps_the_other_flags() {
+        let slot = |n| ProfileSlot::new(n).unwrap();
+        let mut state = FakeState::new(Link::Wired);
+        state.profile_enable = 0b0111;
+        let mouse = FakeMouse::mouse_with(state);
+        let frame = mouse.profile_enable_frame(slot(2), false).unwrap();
+        assert_eq!(frame.data, [0b0101]);
+        assert!(matches!(
+            mouse.profile_enable_frame(slot(1), false),
+            Err(TransportError::DisableActive(1))
+        ));
+
+        let mut state = FakeState::new(Link::Wired);
+        state.profile_enable = 0b0010;
+        let mouse = FakeMouse::mouse_with(state);
+        assert!(matches!(
+            mouse.profile_enable_frame(slot(2), false),
+            Err(TransportError::DisableLast)
         ));
     }
 
