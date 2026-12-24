@@ -1,3 +1,4 @@
+mod backups;
 mod device;
 mod draft;
 mod keys;
@@ -7,8 +8,12 @@ mod portrait;
 mod theme;
 mod view;
 
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result};
 use clap::Parser;
 use gpui_kit::{prelude::*, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use inzone_backup::Store;
 use inzone_core::ids::Link;
 
 use crate::device::{DeviceHandle, Source};
@@ -30,6 +35,10 @@ struct Args {
     /// Let Apply send set and save commands to the mouse.
     #[arg(long)]
     allow_write: bool,
+    /// Folder for backups instead of the usual one, which the window shows
+    /// under Backups.
+    #[arg(long, value_name = "DIR")]
+    backup_dir: Option<PathBuf>,
     /// Colours of the window.
     #[arg(long, value_enum, default_value_t = theme::Choice::System)]
     theme: theme::Choice,
@@ -41,8 +50,13 @@ enum FakeLink {
     Dongle,
 }
 
-fn main() {
+fn main() -> Result<()> {
     let args = Args::parse();
+    let store = match args.backup_dir {
+        Some(dir) => Store::new(dir),
+        None => Store::usual(args.fake.is_some())
+            .context("no home folder to keep backups in; give one with --backup-dir")?,
+    };
     let (source, label) = match args.fake {
         Some(FakeLink::Wired) => (Source::Fake(Link::Wired), "Fake mouse"),
         Some(FakeLink::Dongle) => (Source::Fake(Link::Dongle), "Fake mouse"),
@@ -68,7 +82,7 @@ fn main() {
                 cx,
                 move |window, cx| {
                     theme::init(args.theme, window, cx);
-                    cx.new(|cx| SettingsView::new(device, label.into(), window, cx))
+                    cx.new(|cx| SettingsView::new(device, store, label.into(), window, cx))
                 },
             );
             // GPUI only logs a failed window through `log`, which nothing here
@@ -83,4 +97,5 @@ fn main() {
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             cx.activate(true);
         });
+    Ok(())
 }

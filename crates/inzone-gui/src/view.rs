@@ -24,6 +24,7 @@ use gpui_kit::{
     Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
     Pixels, Point, Rgba, Role, SharedString, Size, Subscription, Task, TestSupportExt as _, Window,
 };
+use inzone_backup::{Kept, Store};
 use inzone_core::frame::Frame;
 use inzone_core::ids::Link;
 use inzone_core::left_click;
@@ -34,6 +35,7 @@ use inzone_core::write::{self, MAX_PROFILE_NAME_CHARS};
 use inzone_picture::Camera;
 use inzone_transport::AnyMouse;
 
+use crate::backups::{BackupsEvent, BackupsPage};
 use crate::device::{self, DeviceEvent, DeviceHandle, Outcome};
 use crate::draft::{Control, ProfileDraft, ProfileMeta};
 use crate::keys;
@@ -45,6 +47,9 @@ use crate::theme::{self, Roles};
 /// Side of the picture in a narrow window, and while the mouse is out of reach.
 const NARROW_PICTURE: f32 = 300.;
 const SMALL_PICTURE: f32 = 260.;
+
+/// The most frames a preview spells out.
+const SHOWN_FRAMES: usize = 8;
 
 const DPI_PRESETS: [u32; 6] = [400, 800, 1600, 3200, 6400, 12_800];
 const LIFT_OFFS: [(LiftOff, &str); 3] = [
@@ -98,6 +103,8 @@ struct Entry {
 enum Risky {
     Apply,
     Activate(ProfileSlot),
+    /// What to restore is in `to_restore`.
+    Restore,
     CloseWindow,
 }
 
@@ -129,6 +136,8 @@ struct Turn {
 
 pub struct SettingsView {
     device: DeviceHandle,
+    /// Where the mouse is backed up before every write.
+    store: Store,
     source_label: SharedString,
     snapshot: Option<Snapshot>,
     /// Unapplied changes, one entry per profile, so that looking at another
@@ -138,6 +147,11 @@ pub struct SettingsView {
     busy: bool,
     error: Option<String>,
     last_outcome: Option<Outcome>,
+    /// The backup made for the write that `last_outcome` is about.
+    before_write: Option<Kept>,
+    /// The page that takes the place of the settings while it is open.
+    backups: Option<(Entity<BackupsPage>, Subscription)>,
+    to_restore: Option<Kept>,
     /// The button the action panel is about.
     button: usize,
     /// The group of actions on show, which may differ from the button's own
@@ -186,6 +200,7 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn new(
         device: DeviceHandle,
+        store: Store,
         source_label: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -330,6 +345,7 @@ impl SettingsView {
 
         let mut view = Self {
             device,
+            store,
             source_label,
             snapshot: None,
             drafts: Default::default(),
@@ -337,6 +353,9 @@ impl SettingsView {
             busy: false,
             error: None,
             last_outcome: None,
+            before_write: None,
+            backups: None,
+            to_restore: None,
             // Side 2: the main buttons are the ones people rarely remap.
             button: 4,
             kind: ActionKind::Default,
@@ -910,18 +929,17 @@ impl SettingsView {
             .is_ok_and(|p| !p.frames.is_empty() || p.enable.is_some())
     }
 
-    /// Asks before `write` when `settings`, which it puts in use or into the
-    /// mouse, have no left click. Returns whether it asked. A locked window
-    /// sends nothing, so there is nothing to ask.
+    /// Asks before `write` when what it puts in use or into the mouse has no
+    /// left click. Returns whether it asked. A locked window sends nothing, so
+    /// there is nothing to ask.
     fn ask_first(
         &mut self,
         write: Risky,
-        settings: Option<ProfileSettings>,
+        has_left_click: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let safe = settings.is_none_or(|s| s.has_left_click());
-        if safe || !self.device.writes_allowed() {
+        if has_left_click || !self.device.writes_allowed() {
             return false;
         }
         self.confirm = Some(write);
@@ -942,6 +960,11 @@ impl SettingsView {
         match write {
             Some(Risky::Apply) => self.send_changes(window, cx),
             Some(Risky::Activate(slot)) => self.send_activate(slot, window, cx),
+            Some(Risky::Restore) => {
+                if let Some(kept) = self.to_restore.take() {
+                    self.send_restore(kept, window, cx);
+                }
+            }
             Some(Risky::CloseWindow) => {
                 self.allow_close = true;
                 window.remove_window();
@@ -951,7 +974,8 @@ impl SettingsView {
     }
 
     pub fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ask_first(Risky::Apply, self.draft(), window, cx) {
+        let safe = self.draft().is_none_or(|d| d.has_left_click());
+        if !self.ask_first(Risky::Apply, safe, window, cx) {
             self.send_changes(window, cx);
         }
     }
@@ -983,7 +1007,8 @@ impl SettingsView {
     /// Makes the profile on show the one in use. What counts for the left
     /// click is what the mouse holds, not changes that are not applied yet.
     pub fn activate(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ask_first(Risky::Activate(slot), self.settings(), window, cx) {
+        let safe = self.settings().is_none_or(|s| s.has_left_click());
+        if !self.ask_first(Risky::Activate(slot), safe, window, cx) {
             self.send_activate(slot, window, cx);
         }
     }
@@ -992,6 +1017,46 @@ impl SettingsView {
         self.run_write(slot, None, window, cx, move |d, allowed| {
             device::activate(d, allowed, slot)
         });
+    }
+
+    /// Puts all four profiles back to how a backup has them. Changes that are
+    /// not applied yet stay.
+    fn restore(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
+        // The page does not know about a write that is still on its way.
+        if self.busy {
+            return;
+        }
+        let safe = kept.backup.without_left_click().is_none();
+        self.to_restore = Some(kept.clone());
+        if !self.ask_first(Risky::Restore, safe, window, cx) {
+            self.send_restore(kept, window, cx);
+        }
+    }
+
+    fn send_restore(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
+        self.to_restore = None;
+        let Some(slot) = self.snapshot.as_ref().map(|s| s.slot) else {
+            return;
+        };
+        self.run_write(slot, None, window, cx, move |d, allowed| {
+            device::restore(d, allowed, &kept.backup)
+        });
+    }
+
+    fn toggle_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backups.take().is_none() {
+            self.stop_recording();
+            let (device, store) = (self.device.clone(), self.store.clone());
+            let page = cx.new(|cx| BackupsPage::new(device, store, cx));
+            let events = cx.subscribe_in(&page, window, |this, _, event, window, cx| match event {
+                BackupsEvent::Restore(kept) => this.restore((**kept).clone(), window, cx),
+                BackupsEvent::Close => this.toggle_backups(window, cx),
+            });
+            self.backups = Some((page, events));
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
     }
 
     /// `applied` is what the mouse holds once the write has gone through, for
@@ -1006,16 +1071,20 @@ impl SettingsView {
     ) {
         let device = self.device.clone();
         let allowed = device.writes_allowed();
-        let write = cx.background_spawn(async move { device.write(move |d| f(d, allowed)) });
+        let store = self.store.clone();
+        let write = cx.background_spawn(async move {
+            device.write(move |d| device::backed_up(d, allowed, &store, f))
+        });
         self.busy = true;
         self._job = Some(cx.spawn_in(window, async move |this, cx| {
             let result = write.await;
             this.update_in(cx, |view, window, cx| {
                 view.busy = false;
                 match result {
-                    Ok(outcome) => {
-                        let sent = matches!(outcome, Outcome::Sent { .. });
+                    Ok((outcome, kept)) => {
+                        let sent = !matches!(outcome, Outcome::Preview { .. });
                         view.last_outcome = Some(outcome);
+                        view.before_write = kept;
                         view.error = None;
                         if sent {
                             // What was sent is no longer a change, so the
@@ -1029,6 +1098,9 @@ impl SettingsView {
                         }
                     }
                     Err(err) => view.error = Some(format!("{err:#}")),
+                }
+                if let Some((page, _)) = &view.backups {
+                    page.update(cx, |page, cx| page.reload(false, cx));
                 }
                 cx.notify();
             })
@@ -1077,7 +1149,15 @@ impl Render for SettingsView {
         self.portrait.update(cx, |portrait, cx| {
             portrait.order(camera, look.paint(), side, turning, window, cx)
         });
+        let page = self.backups.as_ref().map(|(page, _)| page.clone());
         let body: AnyElement = match draft {
+            _ if page.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .children(page)
+                .into_any_element(),
             Some(draft) if wide => self
                 .render_wide(&snap, &draft, viewport, cx)
                 .into_any_element(),
@@ -1177,9 +1257,15 @@ impl SettingsView {
         ];
         let fnatic = snap.info.model == Model::Fnatic;
         let about = div()
-            .flex_none()
             .min_w_0()
-            .when(wide, |d| d.max_w(px(320.)))
+            // On its own line in a narrow window, where the facts give way.
+            .map(|d| {
+                if wide {
+                    d.flex_none().max_w(px(320.))
+                } else {
+                    d.flex_1()
+                }
+            })
             .overflow_hidden()
             .child(
                 div()
@@ -1233,6 +1319,14 @@ impl SettingsView {
             .items_center()
             .gap_2()
             .child(theme_btn)
+            .child(
+                Button::new("backups-toggle")
+                    .ghost()
+                    .label("Backups")
+                    .selected(self.backups.is_some())
+                    .toggled(self.backups.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_backups(window, cx))),
+            )
             .child(reload);
         let profiles = self.render_profiles(snap, cx);
         let bar = div().flex_none().border_b_1().border_color(c.line);
@@ -1256,6 +1350,7 @@ impl SettingsView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .child(about)
                         .child(controls),
                 )
@@ -2800,7 +2895,12 @@ impl SettingsView {
                     ""
                 };
                 let joined = frames.join(" | ");
-                let text = format!("Not sent. Would send: {joined}{save}");
+                // A restore can take dozens; they would fill the window.
+                let text = if frames.len() > SHOWN_FRAMES {
+                    format!("Not sent. Would send {} frames{save}", frames.len())
+                } else {
+                    format!("Not sent. Would send: {joined}{save}")
+                };
                 let copy_text = joined.clone();
                 return Some(
                     div()
@@ -2833,11 +2933,17 @@ impl SettingsView {
             }
             Some(Outcome::Sent { frames, saved }) => {
                 let save = if *saved { ", profile saved" } else { "" };
-                return Some(line(
-                    format!("Sent {frames} frame(s), all acknowledged{save}."),
-                    c.success,
-                    false,
-                ));
+                let text = format!("Sent {frames} frame(s), all acknowledged{save}.");
+                return Some(self.with_way_back(line(text, c.success, false), cx));
+            }
+            Some(Outcome::Restored { left: 0 }) => {
+                let text = "Restored. The mouse now reports what the backup holds.";
+                return Some(self.with_way_back(line(text.to_owned(), c.success, false), cx));
+            }
+            Some(Outcome::Restored { left }) => {
+                let text =
+                    format!("The mouse took every frame, but {left} still differ from the backup.");
+                return Some(self.with_way_back(line(text, c.warning, true), cx));
             }
             None => {}
         }
@@ -2894,6 +3000,32 @@ impl SettingsView {
                 .child(summary)
                 .into_any_element(),
         )
+    }
+
+    /// What a write did, next to a button that takes it back.
+    fn with_way_back(&self, status: AnyElement, cx: &Context<Self>) -> AnyElement {
+        let Some(kept) = self.before_write.clone() else {
+            return status;
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(status)
+            .child(
+                Button::new("put-back")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Undo2)
+                    .label("Put back")
+                    .tooltip("Restores the backup made just before this")
+                    .disabled(self.busy || self.confirm.is_some())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.restore(kept.clone(), window, cx)
+                    })),
+            )
+            .into_any_element()
     }
 
     /// Shown when closing with unsaved edits, or as long as the profile, with
@@ -2966,7 +3098,12 @@ impl SettingsView {
                     .test_support(),
             );
         }
-        let slot = self.snapshot.as_ref()?.slot;
+        let restoring = self
+            .to_restore
+            .as_ref()
+            .filter(|_| self.confirm == Some(Risky::Restore))
+            .and_then(|kept| kept.backup.without_left_click());
+        let slot = restoring.unwrap_or(self.snapshot.as_ref()?.slot);
         if self.confirm.is_none() && self.draft()?.has_left_click() {
             return None;
         }
@@ -2976,6 +3113,9 @@ impl SettingsView {
             Some(Risky::Apply) => format!("Send profile {n} without a left click?"),
             Some(Risky::Activate(_)) => {
                 format!("Make profile {n} active? None of its buttons left-clicks.")
+            }
+            Some(Risky::Restore) => {
+                format!("Restore this backup? No button left-clicks in its profile {n}.")
             }
             Some(Risky::CloseWindow) => unreachable!(),
         };
@@ -3431,7 +3571,7 @@ fn segmented<const N: usize>(
         }))
 }
 
-fn heading(id: &'static str, level: usize, text: impl Into<SharedString>) -> impl IntoElement {
+pub fn heading(id: &'static str, level: usize, text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .id(id)
         .role(Role::Heading)
@@ -3442,7 +3582,7 @@ fn heading(id: &'static str, level: usize, text: impl Into<SharedString>) -> imp
         .test_support()
 }
 
-fn hint(text: impl Into<SharedString>, c: &Roles) -> Div {
+pub fn hint(text: impl Into<SharedString>, c: &Roles) -> Div {
     div().text_xs().text_color(c.muted).child(text.into())
 }
 
@@ -3513,12 +3653,30 @@ mod tests {
         allow_writes: bool,
         (width, height): (f32, f32),
     ) -> (WindowHandle<Root>, Entity<SettingsView>) {
+        let dir = tempfile::tempdir().expect("make a folder");
+        let store = Store::new(dir.path());
+        // Goes away with the app.
+        cx.update(|cx| cx.set_global(Folder(dir)));
+        open_with_store(cx, allow_writes, (width, height), store)
+    }
+
+    struct Folder(#[allow(dead_code)] tempfile::TempDir);
+
+    impl gpui_kit::Global for Folder {}
+
+    fn open_with_store(
+        cx: &mut TestAppContext,
+        allow_writes: bool,
+        (width, height): (f32, f32),
+        store: Store,
+    ) -> (WindowHandle<Root>, Entity<SettingsView>) {
         cx.update(gpui_kit::init);
         let device = DeviceHandle::spawn(Source::Fake(Link::Dongle), allow_writes);
         let mut content = None;
         let window = cx.open_window(gpui_kit::size(px(width), px(height)), |window, cx| {
             theme::init(theme::Choice::System, window, cx);
-            let view = cx.new(|cx| SettingsView::new(device, "Fake mouse".into(), window, cx));
+            let view =
+                cx.new(|cx| SettingsView::new(device, store, "Fake mouse".into(), window, cx));
             content = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -3665,6 +3823,119 @@ mod tests {
             assert_eq!(read_back.button(4), ButtonChoice::Off);
             assert!(!v.dirty());
         });
+    }
+
+    fn row_changes(cx: &mut TestAppContext, view: &Entity<SettingsView>) -> Vec<Option<usize>> {
+        view.read_with(cx, |v, cx| {
+            let (page, _) = v.backups.as_ref().expect("the page is open");
+            page.read(cx).changes_per_row()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn an_applied_change_can_be_put_back_with_one_click(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        click(cx, window, "increment");
+        click(cx, window, "apply");
+        let dpi = |v: &SettingsView| v.settings().unwrap().function.dpi.get();
+        read(cx, &view, |v| assert_eq!(dpi(v), 850));
+        click(cx, window, "put-back");
+        read(cx, &view, |v| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            assert_eq!(v.last_outcome, Some(Outcome::Restored { left: 0 }));
+            assert_eq!(dpi(v), 800);
+            assert!(!v.dirty());
+        });
+        // That was a write as well.
+        click(cx, window, "put-back");
+        read(cx, &view, |v| assert_eq!(dpi(v), 850));
+    }
+
+    #[gpui_kit::test]
+    fn the_backups_page_lists_and_restores(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        click(cx, window, "backups-toggle");
+        assert_eq!(row_changes(cx, &view), []);
+        click(cx, window, "back-up-now");
+        assert_eq!(row_changes(cx, &view), [Some(0)]);
+        click(cx, window, "backups-close");
+        read(cx, &view, |v| assert!(v.backups.is_none()));
+
+        click(cx, window, "increment");
+        click(cx, window, "apply");
+        click(cx, window, ("profile", 1usize));
+        click(cx, window, "activate");
+        click(cx, window, "backups-toggle");
+        // Before the switch, and before the DPI too.
+        assert_eq!(row_changes(cx, &view), [Some(1), Some(2)]);
+        click(cx, window, ("restore", 1usize));
+        assert_eq!(row_changes(cx, &view), [Some(2), Some(1), Some(0)]);
+        click(cx, window, "backups-toggle");
+        click(cx, window, ("profile", 0usize));
+        read(cx, &view, |v| {
+            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 1);
+            assert_eq!(v.settings().unwrap().function.dpi.get(), 800);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn restoring_a_backup_without_left_click_asks_first(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        turn_left_off(cx, window);
+        click(cx, window, "apply");
+        click(cx, window, "confirm-send");
+        // Puts the left click back, then takes that back.
+        click(cx, window, "put-back");
+        read(cx, &view, |v| {
+            assert_eq!(left_on_mouse(v), ButtonChoice::Default)
+        });
+        click(cx, window, "put-back");
+        read(cx, &view, |v| {
+            assert_eq!(v.confirm, Some(Risky::Restore));
+            assert_eq!(left_on_mouse(v), ButtonChoice::Default);
+        });
+        click(cx, window, "confirm-send");
+        read(cx, &view, |v| {
+            assert_eq!(left_on_mouse(v), ButtonChoice::Off)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn nothing_is_applied_without_a_backup(cx: &mut TestAppContext) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(file.path().join("sub"));
+        let (window, view) = open_with_store(cx, true, (1200., 820.), store);
+        click(cx, window, "increment");
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            let err = v.error.as_ref().expect("an error");
+            assert!(err.contains("nothing was sent"), "{err}");
+            assert_eq!(v.settings().unwrap().function.dpi.get(), 800);
+            assert!(v.dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_locked_window_only_previews_a_restore(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut other = inzone_transport::fake::FakeState::new(Link::Dongle);
+        other.profiles[0].function[3] = 31;
+        let other = inzone_transport::fake::FakeMouse::mouse_with(other);
+        store.keep(&other.back_up().unwrap()).unwrap();
+
+        let (window, view) = open_with_store(cx, false, (1200., 820.), store);
+        click(cx, window, "backups-toggle");
+        assert_eq!(row_changes(cx, &view), [Some(1)]);
+        click(cx, window, ("restore", 0usize));
+        read(cx, &view, |v| {
+            let Some(Outcome::Preview { frames, .. }) = &v.last_outcome else {
+                panic!("{:?}", v.last_outcome);
+            };
+            assert_eq!(frames[0], "20 07 10 02 1f 00");
+            assert_eq!(frames.len(), 4);
+        });
+        assert_eq!(row_changes(cx, &view), [Some(1)]);
     }
 
     #[gpui_kit::test]

@@ -23,6 +23,7 @@ real mouse yet. Write commands print the frames they would send unless you add
 | `inzone-transport` | request/answer over a `Port`, and `FakeMouse` for tests and `--fake`. No HID library. |
 | `inzone-hid` | finds and opens a real mouse through hidapi. |
 | `inzone-picture` | draws the mouse in 3D into a plain pixel buffer. No window, no GPU, no dependencies. |
+| `inzone-backup` | keeps backups of all four profiles as files in a folder. Never touches the mouse. |
 | `inzone-cli` | the `inzone` binary. |
 | `inzone-gui` | the `inzone-gui` desktop app (GPUI with GPUI Kit components). |
 
@@ -96,12 +97,30 @@ inzone save --profile 2 --allow-write
 inzone set active-profile 3 --allow-write
 inzone set --profile 2 profile-name "FPS"
 inzone set --profile 2 profile-enable off
+
+inzone backup               # keep all four profiles in a file; only reads
+inzone backups              # list them, and show the folder
+inzone restore --allow-write        # back to how it was before the last write
+inzone restore <file> --allow-write
 ```
 
 A single `set` most likely changes only the live setting; `--save` (or
 `inzone save`) writes the profile to onboard memory the way Sony's Save button
 does. Firmware update and dongle pairing are not implemented and cannot be
 sent.
+
+Before anything is sent, the settings, names and switches of all four profiles
+go into a new file, unless the newest backup already holds the same. If that
+fails, nothing is sent; `--no-backup` goes on without it. `restore` sends only
+what differs, saves the changed profiles to onboard memory, and then reads the
+mouse again to check. It makes a backup first too, so running it twice brings
+you back to where you were.
+
+The files are in `~/.local/share/inzone-mouse/backups` on Linux and
+`~/Library/Application Support/inzone-mouse/backups` on macOS, or wherever
+`--backup-dir` says. None is ever deleted. The fake mouse has a folder of its
+own, `fake-backups`. A backup holds the bytes that the mouse answered with, and
+your profile names. Firmware and pairing are not in it.
 
 If a change would leave a profile where no button left-clicks, `set` and `save`
 stop and print the command that undoes it, since the mouse itself could no
@@ -157,6 +176,10 @@ from the mouse (battery level, charging and active profile) update the window in
 place without discarding pending edits. When the dongle loses the mouse, the
 window says so, and reads the mouse again once it is back. Closing the window
 with unsaved changes asks for confirmation first.
+
+Before anything is sent, the window makes the same backup as the CLI. **Put
+back** beside the message about a write restores it in one click. **Backups**
+lists all of them, with what each would change on the mouse as it is now.
 
 Writes follow the same rule as the CLI: without `--allow-write`, Apply
 (`Ctrl/Cmd+Enter`) previews the frames it would send and lets you copy them.
