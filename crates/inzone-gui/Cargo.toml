@@ -15,6 +15,7 @@ inzone-core.workspace = true
 inzone-transport.workspace = true
 inzone-hid.workspace = true
 inzone-backup.workspace = true
+inzone-transaction.workspace = true
 inzone-picture.workspace = true
 clap.workspace = true
 anyhow.workspace = true

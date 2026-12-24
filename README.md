@@ -24,6 +24,7 @@ real mouse yet. Write commands print the frames they would send unless you add
 | `inzone-hid` | finds and opens a real mouse through hidapi. |
 | `inzone-picture` | draws the mouse in 3D into a plain pixel buffer. No window, no GPU, no dependencies. |
 | `inzone-backup` | keeps backups of all four profiles as files in a folder. Never touches the mouse. |
+| `inzone-transaction` | shared backup checkpoints, write/save execution, and verified restore operations for CLI and GUI. |
 | `inzone-cli` | the `inzone` binary. |
 | `inzone-gui` | the `inzone-gui` desktop app (GPUI with GPUI Kit components). |
 

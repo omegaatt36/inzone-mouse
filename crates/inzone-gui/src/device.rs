@@ -18,6 +18,7 @@ use inzone_core::read::{self, Notification};
 use inzone_core::settings::ProfileSlot;
 use inzone_core::write;
 use inzone_hid::{Hid, OpenError};
+use inzone_transaction::{self as transaction, Applied, Restored};
 use inzone_transport::fake::FakeMouse;
 use inzone_transport::AnyMouse;
 
@@ -267,36 +268,26 @@ pub fn backed_up(
     store: &Store,
     write: impl FnOnce(&AnyMouse, bool) -> Result<Outcome>,
 ) -> Result<(Outcome, Option<Kept>)> {
-    let kept = if writes_allowed {
-        let kept = device
-            .back_up()
-            .map_err(anyhow::Error::from)
-            .and_then(|backup| Ok(store.keep(&backup)?))
-            .context("No backup could be made, so nothing was sent")?;
-        Some(kept)
-    } else {
-        None
-    };
-    let mut outcome = write(device, writes_allowed);
-    if kept.is_some() {
-        outcome = outcome.context("Not all of it was sent. Backups has the mouse as it was before");
-    }
-    Ok((outcome?, kept))
+    transaction::with_checkpoint(
+        device,
+        writes_allowed,
+        Some(store),
+        |_| {},
+        || write(device, writes_allowed),
+    )
 }
 
 /// Puts all four profiles back to how `backup` has them, sending only what
 /// differs, or describes the frames when writes are locked.
 pub fn restore(device: &AnyMouse, writes_allowed: bool, backup: &Backup) -> Result<Outcome> {
-    let frames = backup.frames_from(Some(&device.back_up()?))?;
-    if !writes_allowed {
-        return Ok(Outcome::Preview {
-            frames: frames.iter().map(Frame::to_hex).collect::<Result<_, _>>()?,
+    let plan = transaction::plan_restore(device, backup, true)?;
+    match transaction::restore(device, writes_allowed, backup, &plan)? {
+        Restored::Preview { frames } => Ok(Outcome::Preview {
+            frames,
             then_save: false,
-        });
+        }),
+        Restored::Sent { left, .. } => Ok(Outcome::Restored { left }),
     }
-    device.set(&frames)?;
-    let left = backup.frames_from(Some(&device.back_up()?))?.len();
-    Ok(Outcome::Restored { left })
 }
 
 /// Sends `frames`, then turns the profile on or off if `enable` says so, and,
@@ -315,23 +306,13 @@ pub fn apply(
     if let Some(on) = enable {
         frames.push(device.profile_enable_frame(slot, on)?);
     }
-    if !writes_allowed {
-        return Ok(Outcome::Preview {
-            frames: frames.iter().map(Frame::to_hex).collect::<Result<_, _>>()?,
-            then_save: save,
-        });
+    match transaction::apply(device, writes_allowed, &frames, save.then_some(slot))? {
+        Applied::Preview { frames, then_save } => Ok(Outcome::Preview { frames, then_save }),
+        Applied::Sent { frames, save_frames } => Ok(Outcome::Sent {
+            frames: frames + save_frames,
+            saved: save,
+        }),
     }
-    device.set(&frames)?;
-    let mut sent = frames.len();
-    if save {
-        let save_frames = device.save_frames(slot)?;
-        device.set(&save_frames)?;
-        sent += save_frames.len();
-    }
-    Ok(Outcome::Sent {
-        frames: sent,
-        saved: save,
-    })
 }
 
 /// Switches the active profile, or describes the frame when writes are

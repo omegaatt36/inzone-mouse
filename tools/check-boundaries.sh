@@ -15,13 +15,13 @@ if ! depends_on_hidapi inzone-hid; then
     exit 1
 fi
 
-for crate in inzone-core inzone-transport inzone-backup; do
+for crate in inzone-core inzone-transport inzone-backup inzone-transaction; do
     if depends_on_hidapi "$crate"; then
         echo "$crate depends on hidapi; device code belongs in inzone-hid" >&2
         exit 1
     fi
 done
-echo "inzone-core, inzone-transport and inzone-backup are free of hidapi"
+echo "inzone-core, inzone-transport, inzone-backup and inzone-transaction are free of hidapi"
 
 # The painter takes numbers and returns pixels; anything it needs from a window
 # or a device belongs in inzone-gui.
