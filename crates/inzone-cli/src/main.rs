@@ -16,6 +16,7 @@ use inzone_core::write;
 use inzone_hid::{DeviceInfo, Hid};
 use inzone_transport::fake::FakeMouse;
 use inzone_transport::recording::RecordingPort;
+use inzone_transaction::{self as transaction, Applied, Restored};
 use inzone_transport::AnyMouse;
 
 /// Read and change the settings of a Sony INZONE Mouse-A without a browser.
@@ -284,8 +285,9 @@ fn main() -> Result<()> {
             let slot = resolve_profile(&mouse, requested)?;
             let (modes, targets) = mouse.buttons(slot)?;
             check_left_click(slot, &modes, &targets, &permit)?;
-            back_up_first(&mouse, &permit)?;
-            send(&mouse, &mouse.save_frames(slot)?, allow_write)
+            run_write(&mouse, &permit, || {
+                send(&mouse, &mouse.save_frames(slot)?, allow_write, None)
+            })
         }
         Command::Backup { path } => {
             let store = connection.store()?;
@@ -401,43 +403,46 @@ fn restore(mouse: &AnyMouse, kept: &Kept, read_first: bool, permit: &Permit) -> 
     for (slot, s) in kept.backup.settings()? {
         check_left_click(slot, &s.modes, &s.targets, permit)?;
     }
-    let now = if read_first {
-        Some(mouse.back_up().context(
-            "read the mouse; add --no-backup to send the whole backup without reading it first",
-        )?)
-    } else {
-        None
-    };
-    let frames = kept.backup.frames_from(now.as_ref())?;
-    if frames.is_empty() {
+    let plan = transaction::plan_restore(mouse, &kept.backup, read_first)
+        .context("plan restore; add --no-backup to send the whole backup without reading it first")?;
+    if plan.frames.is_empty() {
         println!("the mouse holds this already; `inzone backups` lists older ones");
         return Ok(());
     }
-    if let (Some(now), Some(store)) = (&now, &permit.store) {
-        let before = store.keep(now)?;
+    if let Some(before) = transaction::checkpoint(
+        mouse,
+        permit.write,
+        permit.store.as_ref(),
+        plan.current.as_ref(),
+    )? {
         println!("backup made: {}", before.path.display());
     }
-    send(mouse, &frames, permit.write)?;
-    if permit.write {
-        let left = kept.backup.frames_from(Some(&mouse.back_up()?))?.len();
-        if left > 0 {
-            bail!("the mouse took every frame but still differs from the backup in {left}");
+    match transaction::restore(mouse, permit.write, &kept.backup, &plan)? {
+        Restored::Preview { frames } => print_preview(&frames),
+        Restored::Sent { frames, left } => {
+            print_sent(frames);
+            if left > 0 {
+                bail!("the mouse took every frame but still differs from the backup in {left}");
+            }
+            println!("checked: the mouse now reports what the backup holds");
         }
-        println!("checked: the mouse now reports what the backup holds");
     }
     Ok(())
 }
 
-/// Backs the mouse up before the first frame of a real write.
-fn back_up_first(mouse: &AnyMouse, permit: &Permit) -> Result<()> {
-    if let (true, Some(store)) = (permit.write, &permit.store) {
-        let kept = mouse
-            .back_up()
-            .map_err(anyhow::Error::from)
-            .and_then(|backup| Ok(store.keep(&backup)?))
-            .context("no backup, so nothing was sent; add --no-backup to go on without one")?;
-        println!("backup made: {}", kept.path.display());
-    }
+/// Runs a write after the shared checkpoint and prints its recovery path.
+fn run_write(mouse: &AnyMouse, permit: &Permit, execute: impl FnOnce() -> Result<()>) -> Result<()> {
+    transaction::with_checkpoint(
+        mouse,
+        permit.write,
+        permit.store.as_ref(),
+        |kept| {
+            if let Some(kept) = kept {
+                println!("backup made: {}", kept.path.display());
+            }
+        },
+        execute,
+    )?;
     Ok(())
 }
 
@@ -451,17 +456,41 @@ fn resolve_profile(mouse: &AnyMouse, requested: Option<ProfileSlot>) -> Result<P
     }
 }
 
-/// Sends `frames`, or prints them when writes are not allowed.
-fn send(mouse: &AnyMouse, frames: &[Frame], allow_write: bool) -> Result<()> {
-    if !allow_write {
-        println!("not sent (add --allow-write to send); frames without zero padding:");
-        for f in frames {
-            println!("  {}", f.to_hex()?);
-        }
-        return Ok(());
+fn print_preview(frames: &[String]) {
+    println!("not sent (add --allow-write to send); frames without zero padding:");
+    for frame in frames {
+        println!("  {frame}");
     }
-    mouse.set(frames)?;
-    println!("sent {} frame(s), all acknowledged", frames.len());
+}
+
+fn print_sent(frames: usize) {
+    println!("sent {frames} frame(s), all acknowledged");
+}
+
+/// Runs the common write operation and presents its outcome.
+fn send(
+    mouse: &AnyMouse,
+    frames: &[Frame],
+    allow_write: bool,
+    save: Option<ProfileSlot>,
+) -> Result<()> {
+    match transaction::apply(mouse, allow_write, frames, save)? {
+        Applied::Preview { frames, then_save } => {
+            print_preview(&frames);
+            if let (true, Some(slot)) = (then_save, save) {
+                println!(
+                    "then save profile {} (built from what the mouse reports after the change)",
+                    slot.get()
+                );
+            }
+        }
+        Applied::Sent { frames, save_frames } => {
+            print_sent(frames);
+            if save_frames > 0 {
+                print_sent(save_frames);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -509,8 +538,7 @@ fn set(
         let (modes, targets) = mouse.buttons(slot)?;
         check_left_click(slot, &modes, &targets, permit)?;
         let frame = write::active_profile(slot);
-        back_up_first(mouse, permit)?;
-        return send(mouse, &[frame], allow_write);
+        return run_write(mouse, permit, || send(mouse, &[frame], allow_write, None));
     }
 
     let slot = resolve_profile(mouse, requested)?;
@@ -579,20 +607,9 @@ fn set(
         let (modes, targets) = mouse.buttons(slot)?;
         check_left_click(slot, &modes, &targets, permit)?;
     }
-    back_up_first(mouse, permit)?;
-    send(mouse, &frames, allow_write)?;
-
-    if save {
-        if allow_write {
-            send(mouse, &mouse.save_frames(slot)?, true)?;
-        } else {
-            println!(
-                "then save profile {} (built from what the mouse reports after the change)",
-                slot.get()
-            );
-        }
-    }
-    Ok(())
+    run_write(mouse, permit, || {
+        send(mouse, &frames, allow_write, save.then_some(slot))
+    })
 }
 
 fn list(all: bool) -> Result<()> {

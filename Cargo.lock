@@ -3810,6 +3810,7 @@ dependencies = [
  "inzone-backup",
  "inzone-core",
  "inzone-hid",
+ "inzone-transaction",
  "inzone-transport",
  "tempfile",
 ]
@@ -3835,6 +3836,7 @@ dependencies = [
  "inzone-core",
  "inzone-hid",
  "inzone-picture",
+ "inzone-transaction",
  "inzone-transport",
  "tempfile",
 ]
@@ -3852,6 +3854,17 @@ dependencies = [
 [[package]]
 name = "inzone-picture"
 version = "0.0.1"
+
+[[package]]
+name = "inzone-transaction"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "inzone-backup",
+ "inzone-core",
+ "inzone-transport",
+ "tempfile",
+]
 
 [[package]]
 name = "inzone-transport"

@@ -1,0 +1,16 @@
+[package]
+name = "inzone-transaction"
+description = "Shared write transactions for the Sony INZONE Mouse-A."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+inzone-backup.workspace = true
+inzone-core.workspace = true
+inzone-transport.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
