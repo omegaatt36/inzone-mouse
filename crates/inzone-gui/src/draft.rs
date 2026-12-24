@@ -175,12 +175,12 @@ impl ProfileDraft {
 
     /// Notes what a write put on the mouse. Changes made while it was on its
     /// way stay; the history from before it goes.
-    pub fn applied(&mut self, settings: Option<ProfileSettings>, meta_sent: bool) {
+    pub fn applied(&mut self, settings: Option<ProfileSettings>, meta: Option<ProfileMeta>) {
         if let (Some(edit), Some(settings)) = (&mut self.now.settings, settings) {
             edit.base = settings;
         }
-        if meta_sent {
-            self.now.meta = None;
+        if let (Some(edit), Some(meta)) = (&mut self.now.meta, meta) {
+            edit.base = meta;
         }
         self.undo.clear();
         self.redo.clear();
@@ -250,6 +250,20 @@ mod tests {
         let mut expected = fresh;
         expected.function.dpi = dpi(3200);
         assert_eq!(draft.settings(), Some(expected));
+    }
+
+    #[test]
+    fn what_was_typed_during_a_write_stays_a_change() {
+        let mut draft = ProfileDraft::default();
+        draft.edit_meta(meta("Old"), |m| m.name = "Are".to_owned());
+        draft.edit_meta(meta("Old"), |m| m.name = "Arena".to_owned());
+        draft.applied(None, Some(meta("Are")));
+        draft.rebase(&on_mouse(), Some(&meta("Are")));
+        assert_eq!(draft.meta(), Some(&meta("Arena")));
+
+        draft.applied(None, Some(meta("Arena")));
+        draft.rebase(&on_mouse(), Some(&meta("Arena")));
+        assert!(!draft.is_dirty());
     }
 
     #[test]
