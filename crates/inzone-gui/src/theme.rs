@@ -95,23 +95,10 @@ pub struct Roles {
 
     pub success: Hsla,
 
-    /// The outlines of the mouse picture and the lines to its labels.
+    /// The lines from the mouse picture to its labels.
     pub outline: Hsla,
-    pub mouse_body: Hsla,
-    pub mouse_button: Hsla,
-    pub mouse_button_hover: Hsla,
-    pub mouse_wheel: Hsla,
-    pub mouse_shadow: Hsla,
-    pub mouse_shell_hi: Hsla,
-    pub mouse_shell_lo: Hsla,
-    pub mouse_button_hi: Hsla,
-    pub mouse_button_lo: Hsla,
-    pub mouse_well: Hsla,
-    pub mouse_tread: Hsla,
-    pub fnatic_hi: Hsla,
-    pub fnatic_lo: Hsla,
-    pub fnatic_button_hi: Hsla,
-    pub fnatic_button_lo: Hsla,
+    /// The small dongle beside the picture.
+    pub dongle: Hsla,
     pub badge: Hsla,
     pub on_badge: Hsla,
 }
@@ -123,7 +110,7 @@ fn color(hex: u32) -> Hsla {
 }
 
 impl Roles {
-    fn light() -> Self {
+    pub fn light() -> Self {
         use flexoki::*;
         Self {
             background: color(PAPER),
@@ -151,21 +138,7 @@ impl Roles {
             warning_fill: color(RED_50),
             success: color(GREEN_700),
             outline: color(BASE_500),
-            mouse_body: color(BASE_100),
-            mouse_button: color(BASE_50),
-            mouse_button_hover: color(BASE_150),
-            mouse_wheel: color(BASE_200),
-            mouse_shadow: color(BLACK).opacity(0.14),
-            mouse_shell_hi: color(0x3a3937),
-            mouse_shell_lo: color(0x1f1e1d),
-            mouse_button_hi: color(0x454340),
-            mouse_button_lo: color(0x282726),
-            mouse_well: color(0x121110),
-            mouse_tread: color(0x575653),
-            fnatic_hi: color(0xf58220),
-            fnatic_lo: color(0xc95a0b),
-            fnatic_button_hi: color(0xff9636),
-            fnatic_button_lo: color(0xd86711),
+            dongle: color(0x1f1e1d),
             badge: color(BASE_700),
             on_badge: color(PAPER),
         }
@@ -197,21 +170,7 @@ impl Roles {
             warning_fill: color(RED_950),
             success: color(GREEN_400),
             outline: color(BASE_600),
-            mouse_body: color(BASE_950),
-            mouse_button: color(BASE_900),
-            mouse_button_hover: color(BASE_850),
-            mouse_wheel: color(BASE_800),
-            mouse_shadow: color(0x000000).opacity(0.55),
-            mouse_shell_hi: color(0x403e3c),
-            mouse_shell_lo: color(0x21201f),
-            mouse_button_hi: color(0x4c4a47),
-            mouse_button_lo: color(0x2b2a28),
-            mouse_well: color(0x100f0f),
-            mouse_tread: color(0x6f6e69),
-            fnatic_hi: color(0xf58220),
-            fnatic_lo: color(0xb84e07),
-            fnatic_button_hi: color(0xff993a),
-            fnatic_button_lo: color(0xcf600f),
+            dongle: color(0x21201f),
             badge: color(BASE_300),
             on_badge: color(BLACK),
         }

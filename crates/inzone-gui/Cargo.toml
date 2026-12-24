@@ -14,9 +14,11 @@ path = "src/main.rs"
 inzone-core.workspace = true
 inzone-transport.workspace = true
 inzone-hid.workspace = true
+inzone-picture.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

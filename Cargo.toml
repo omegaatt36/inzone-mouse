@@ -33,6 +33,8 @@ anyhow = "1"
 # breaks its API between minor releases. GPUI Kit brings GPUI, its platform
 # layer (with x11 and wayland) and the component library as one dependency.
 gpui-kit = "=1.1.0"
+# Only for the type GPUI takes pixels in; the version GPUI uses.
+image = { version = "0.25", default-features = false }
 
 # Drawing the mouse takes ten times as long without optimisation, which shows
 # when turning it in a debug build.
