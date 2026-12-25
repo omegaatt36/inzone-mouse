@@ -3819,6 +3819,7 @@ dependencies = [
 name = "inzone-core"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3838,6 +3839,7 @@ dependencies = [
  "inzone-picture",
  "inzone-transaction",
  "inzone-transport",
+ "proptest",
  "tempfile",
 ]
 

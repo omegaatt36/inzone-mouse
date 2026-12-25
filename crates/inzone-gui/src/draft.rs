@@ -233,8 +233,10 @@ impl ProfileDraft {
 
 #[cfg(test)]
 mod tests {
+    use inzone_core::profile::ButtonChoice;
     use inzone_core::read::{ButtonMode, KeyAction, Led, ProfileFunction};
     use inzone_core::settings::{Dpi, LiftOff, PollingRate};
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -373,5 +375,220 @@ mod tests {
                 enabled: false
             })
         );
+    }
+
+    /// Any settings the mouse may hold. Often two of them share a value.
+    fn any_settings() -> impl Strategy<Value = ProfileSettings> {
+        let function = (
+            prop::sample::select(PollingRate::ALL.to_vec()),
+            any::<bool>(),
+            prop::sample::select(vec![LiftOff::Short, LiftOff::Middle, LiftOff::Long]),
+            prop::sample::select(vec![100, 800, 1600, 30000]),
+            any::<bool>(),
+            (0..=2u8, 0..=2u8, 0..=2u8, 0..=2u8),
+        )
+            .prop_map(
+                |(polling_rate, angle_snap, lift_off, dpi, motion_sync, led)| {
+                    let (brightness, red, green, blue) = led;
+                    ProfileFunction {
+                        polling_rate,
+                        angle_snap,
+                        lift_off,
+                        dpi: Dpi::new(dpi).unwrap(),
+                        motion_sync,
+                        led: Led {
+                            brightness,
+                            red,
+                            green,
+                            blue,
+                        },
+                    }
+                },
+            );
+        let choice = prop_oneof![
+            Just(ButtonChoice::Default),
+            Just(ButtonChoice::Off),
+            (1..=5u8).prop_map(|b| ButtonChoice::Remap(KeyAction::Mouse(b))),
+        ];
+        (function, prop::collection::vec(choice, 5)).prop_map(|(function, choices)| {
+            let mut settings = ProfileSettings {
+                function,
+                modes: [ButtonMode::Default; 5],
+                targets: [KeyAction::None; 5],
+            };
+            for (i, choice) in choices.into_iter().enumerate() {
+                settings.set_button(i, choice);
+            }
+            settings
+        })
+    }
+
+    /// Every setting that can be changed on its own.
+    fn each(s: &ProfileSettings) -> Vec<String> {
+        let f = &s.function;
+        let mut all = vec![
+            format!("{:?}", f.dpi),
+            format!("{:?}", f.polling_rate),
+            format!("{:?}", f.lift_off),
+            format!("motion sync {}", f.motion_sync),
+            format!("angle snap {}", f.angle_snap),
+            format!("{:?}", f.led),
+        ];
+        all.extend((0..5).map(|i| format!("{:?}", s.button(i))));
+        all
+    }
+
+    type Profile = (ProfileSettings, ProfileMeta);
+
+    fn any_profile() -> impl Strategy<Value = Profile> {
+        (any_settings(), "[ab]?", any::<bool>())
+            .prop_map(|(settings, name, enabled)| (settings, ProfileMeta { name, enabled }))
+    }
+
+    /// [`each`], then the name and the flag.
+    fn each_of((settings, meta): &Profile) -> Vec<String> {
+        let mut all = each(settings);
+        all.push(format!("name {}", meta.name));
+        all.push(format!("enabled {}", meta.enabled));
+        all
+    }
+
+    const NAME: usize = 11;
+    const ENABLED: usize = 12;
+
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// Gives one entry of [`each_of`] the value it has in this profile, as
+        /// a click or as part of a drag.
+        Edit(usize, Profile, bool),
+        LetGo,
+        Undo,
+        Redo,
+        /// The mouse is read again and holds this now.
+        Read(Profile),
+        /// Everything is written to the mouse, and read again.
+        Write,
+    }
+
+    fn any_step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            8 => (0..=ENABLED, any_profile(), any::<bool>())
+                .prop_map(|(i, to, drag)| Step::Edit(i, to, drag)),
+            1 => Just(Step::LetGo),
+            4 => Just(Step::Undo),
+            3 => Just(Step::Redo),
+            2 => any_profile().prop_map(Step::Read),
+            1 => Just(Step::Write),
+        ]
+    }
+
+    fn edit(draft: &mut ProfileDraft, held: &Profile, i: usize, to: &Profile, drag: bool) -> bool {
+        let control = match i {
+            0 => Some(Control::Dpi),
+            5 => Some(Control::LedColour),
+            NAME => Some(Control::Name),
+            _ => None,
+        }
+        .filter(|_| drag);
+        if i >= NAME {
+            return draft.edit_meta(held.1.clone(), control, |m| match i {
+                NAME => m.name.clone_from(&to.1.name),
+                _ => m.enabled = to.1.enabled,
+            });
+        }
+        draft.edit_settings(held.0, control, |s| {
+            let (f, to_f) = (&mut s.function, &to.0.function);
+            match i {
+                0 => f.dpi = to_f.dpi,
+                1 => f.polling_rate = to_f.polling_rate,
+                2 => f.lift_off = to_f.lift_off,
+                3 => f.motion_sync = to_f.motion_sync,
+                4 => f.angle_snap = to_f.angle_snap,
+                5 => f.led = to_f.led,
+                _ => s.set_button(i - 6, to.0.button(i - 6)),
+            }
+        })
+    }
+
+    /// What the window shows: the draft where there is one, else the mouse.
+    fn shown(draft: &ProfileDraft, held: &Profile) -> Profile {
+        (
+            draft.settings().unwrap_or(held.0),
+            draft.meta().unwrap_or(&held.1).clone(),
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(500))]
+
+        /// Any run of changes, undos, redos, reads and writes, then a discard.
+        #[test]
+        fn a_draft_never_loses_or_invents_a_change(
+            mut held in any_profile(),
+            steps in prop::collection::vec(any_step(), 1..40),
+        ) {
+            let mut draft = ProfileDraft::default();
+            // The values given to each entry so far.
+            let mut given = vec![Vec::new(); ENABLED + 1];
+            for step in steps {
+                let before = each_of(&shown(&draft, &held));
+                match &step {
+                    Step::Edit(i, to, drag) => {
+                        let changed = edit(&mut draft, &held, *i, to, *drag);
+                        let mut expected = before.clone();
+                        expected[*i] = each_of(to).swap_remove(*i);
+                        given[*i].push(expected[*i].clone());
+                        prop_assert_eq!(changed, expected != before);
+                        prop_assert_eq!(each_of(&shown(&draft, &held)), expected);
+                    }
+                    Step::LetGo => draft.end_run(),
+                    Step::Undo | Step::Redo => {
+                        let undo = matches!(step, Step::Undo);
+                        let go = |draft: &mut ProfileDraft, undo| {
+                            if undo { draft.undo() } else { draft.redo() }
+                        };
+                        let can = if undo { draft.can_undo() } else { draft.can_redo() };
+                        prop_assert_eq!(go(&mut draft, undo), can);
+                        let after = each_of(&shown(&draft, &held));
+                        // A step always does something, and can be taken back.
+                        prop_assert_eq!(after != before, can);
+                        if can {
+                            prop_assert!(go(&mut draft, !undo));
+                            prop_assert_eq!(each_of(&shown(&draft, &held)), before);
+                            prop_assert!(go(&mut draft, undo));
+                            prop_assert_eq!(each_of(&shown(&draft, &held)), after);
+                        }
+                    }
+                    Step::Read(fresh) => {
+                        let old = each_of(&held);
+                        held = fresh.clone();
+                        draft.rebase(&held.0, Some(&held.1));
+                        let fresh = each_of(&held);
+                        for (i, now) in each_of(&shown(&draft, &held)).iter().enumerate() {
+                            let touched = before[i] != old[i];
+                            prop_assert_eq!(now, if touched { &before[i] } else { &fresh[i] });
+                        }
+                    }
+                    Step::Write => {
+                        held = shown(&draft, &held);
+                        draft.applied(Some(held.0), Some(held.1.clone()));
+                        draft.rebase(&held.0, Some(&held.1));
+                        prop_assert!(!draft.is_dirty() && !draft.can_undo() && !draft.can_redo());
+                        given.iter_mut().for_each(Vec::clear);
+                    }
+                }
+                let (now, held) = (each_of(&shown(&draft, &held)), each_of(&held));
+                prop_assert_eq!(draft.is_dirty(), now != held);
+                for (i, value) in now.iter().enumerate() {
+                    prop_assert!(*value == held[i] || given[i].contains(value), "{}", value);
+                }
+            }
+            // All the way back, there is no change left.
+            while draft.undo() {}
+            prop_assert!(!draft.is_dirty());
+            draft.redo();
+            draft.discard();
+            prop_assert!(!draft.is_dirty() && !draft.can_undo() && !draft.can_redo());
+        }
     }
 }
