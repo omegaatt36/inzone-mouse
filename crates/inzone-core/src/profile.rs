@@ -141,6 +141,8 @@ impl ProfileSettings {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use crate::read::Led;
     use crate::settings::{Dpi, LiftOff, PollingRate};
 
@@ -243,5 +245,92 @@ mod tests {
         assert!(!out.function.motion_sync);
         assert_eq!(out.button(3), ButtonChoice::Off);
         assert_eq!(out.button(4), ButtonChoice::Default);
+    }
+
+    /// Any settings the mouse may hold. Often two of them share a value.
+    fn any_settings() -> impl Strategy<Value = ProfileSettings> {
+        let function = (
+            prop::sample::select(PollingRate::ALL.to_vec()),
+            any::<bool>(),
+            prop::sample::select(vec![LiftOff::Short, LiftOff::Middle, LiftOff::Long]),
+            prop::sample::select(vec![100, 800, 1600, 30000]),
+            any::<bool>(),
+            (0..=2u8, 0..=2u8, 0..=2u8, 0..=2u8),
+        )
+            .prop_map(
+                |(polling_rate, angle_snap, lift_off, dpi, motion_sync, led)| {
+                    let (brightness, red, green, blue) = led;
+                    ProfileFunction {
+                        polling_rate,
+                        angle_snap,
+                        lift_off,
+                        dpi: Dpi::new(dpi).unwrap(),
+                        motion_sync,
+                        led: Led {
+                            brightness,
+                            red,
+                            green,
+                            blue,
+                        },
+                    }
+                },
+            );
+        let choice = prop_oneof![
+            Just(ButtonChoice::Default),
+            Just(ButtonChoice::Off),
+            (1..=5u8).prop_map(|b| ButtonChoice::Remap(KeyAction::Mouse(b))),
+        ];
+        (function, prop::collection::vec(choice, 5)).prop_map(|(function, choices)| {
+            let mut settings = ProfileSettings {
+                function,
+                modes: [ButtonMode::Default; 5],
+                targets: [KeyAction::None; 5],
+            };
+            for (i, choice) in choices.into_iter().enumerate() {
+                settings.set_button(i, choice);
+            }
+            settings
+        })
+    }
+
+    /// Every setting that can be changed on its own.
+    fn each(s: &ProfileSettings) -> Vec<String> {
+        let f = &s.function;
+        let mut all = vec![
+            format!("{:?}", f.dpi),
+            format!("{:?}", f.polling_rate),
+            format!("{:?}", f.lift_off),
+            format!("motion sync {}", f.motion_sync),
+            format!("angle snap {}", f.angle_snap),
+            format!("{:?}", f.led),
+        ];
+        all.extend((0..5).map(|i| format!("{:?}", s.button(i))));
+        all
+    }
+
+    proptest! {
+        #[test]
+        fn rebase_keeps_each_edit_and_nothing_else(
+            base in any_settings(),
+            edited in any_settings(),
+            fresh in any_settings(),
+        ) {
+            let out = each(&base.rebase(&edited, &fresh));
+            let (base, edited, fresh) = (each(&base), each(&edited), each(&fresh));
+            for i in 0..out.len() {
+                let touched = base[i] != edited[i];
+                prop_assert_eq!(&out[i], if touched { &edited[i] } else { &fresh[i] });
+            }
+        }
+
+        #[test]
+        fn each_setting_that_differs_is_one_frame(
+            before in any_settings(),
+            after in any_settings(),
+        ) {
+            let differ = each(&before).iter().zip(each(&after)).filter(|(a, b)| *a != b).count();
+            prop_assert_eq!(before.frames_to(&after, slot()).unwrap().len(), differ);
+            prop_assert_eq!(after.all_frames(slot()).unwrap().len(), each(&after).len());
+        }
     }
 }
