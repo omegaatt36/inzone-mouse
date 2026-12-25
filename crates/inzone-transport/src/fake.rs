@@ -333,8 +333,7 @@ impl FakeMouse {
                 true
             }
             (0x07, [lo, hi]) => {
-                let raw = u16::from_le_bytes([*lo, *hi]);
-                if (1..=599).contains(&raw) {
+                if valid_dpi(*lo, *hi) {
                     p.function[3..5].copy_from_slice(&[*lo, *hi]);
                     true
                 } else {
@@ -358,7 +357,7 @@ impl FakeMouse {
                 true
             }
             (0x50, _) => match (request.packet.part(), d.len()) {
-                (0, 10) => {
+                (0, 10) if valid_function(d) => {
                     p.function.copy_from_slice(d);
                     true
                 }
@@ -371,7 +370,7 @@ impl FakeMouse {
                     state.saved.push(profile);
                     true
                 }
-                (1, 5) | (2, 15) => false,
+                (0, 10) | (1, 5) | (2, 15) => false,
                 _ => return NAK_LENGTH.to_vec(),
             },
             (0x03 | 0x05..=0x10, _) => false,
@@ -385,6 +384,17 @@ impl FakeMouse {
             NAK_DATA.to_vec()
         }
     }
+}
+
+fn valid_function(function: &[u8]) -> bool {
+    let [0..=4, 0..=1, 0..=2, lo, hi, 0..=1, 0..=100, _, _, _] = *function else {
+        return false;
+    };
+    valid_dpi(lo, hi)
+}
+
+fn valid_dpi(lo: u8, hi: u8) -> bool {
+    (1..=599).contains(&u16::from_le_bytes([lo, hi]))
 }
 
 fn valid_mode(mode: u8) -> bool {
@@ -480,5 +490,132 @@ impl Port for FakeMouse {
                 Ok(None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use inzone_core::capture::decode_hex;
+
+    use super::*;
+
+    /// Sends the start of a frame, without its zero padding, and returns
+    /// whether the fake took it. Refusing must change nothing.
+    fn takes(mouse: &FakeMouse, request: &str) -> bool {
+        let mut frame = [0; FRAME_LEN];
+        let bytes = decode_hex(request).unwrap();
+        frame[..bytes.len()].copy_from_slice(&bytes);
+        let before = format!("{:?}", mouse.state().profiles);
+        let switches = (mouse.state().active_profile, mouse.state().profile_enable);
+
+        mouse.write(&frame).unwrap();
+        let answer = mouse.read(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(answer[..3], frame[..3], "{request}");
+        match answer[3..7] {
+            [2, 0xec, 0xac, 0] => true,
+            [3, 0xec, 0xfa, 1..=4] => {
+                assert_eq!(format!("{:?}", mouse.state().profiles), before, "{request}");
+                let now = (mouse.state().active_profile, mouse.state().profile_enable);
+                assert_eq!(now, switches, "{request}");
+                false
+            }
+            ref other => panic!("{request}: {other:02x?}"),
+        }
+    }
+
+    /// Written by hand from the set table in `docs/protocol.md`. A fake that
+    /// takes everything would hide a mistake in the encoders.
+    #[test]
+    fn it_takes_what_the_doc_describes_and_refuses_the_rest() {
+        let name = |part: &str| format!("20 02 {part}");
+        let taken = [
+            "20 00 00 01 01",
+            "20 00 00 01 04",
+            "20 01 00 01 0f",
+            "20 03 10 01 02",
+            "20 05 10 04 64 ff ff ff",
+            "20 06 10 01 01",
+            "20 07 10 02 01 00",
+            "20 07 10 02 57 02",
+            "20 08 10 01 01",
+            "20 10 10 01 04",
+            "20 09 10 07 01 ff 00 00 ff ff ff",
+            "20 09 10 07 05 00 00 00 ff ff ff",
+            "20 09 10 07 05 40 00 00 00 05 00",
+            "20 09 10 07 05 40 00 00 01 01 06",
+            "20 09 10 07 05 40 00 00 02 cd 00",
+            "20 50 10 0a 04 01 02 57 02 01 64 ff ff ff",
+            "20 50 11 05 ff 00 40 ff ff",
+            "20 50 12 0f ff ff ff ff ff ff 00 01 00 ff ff ff ff ff ff",
+        ];
+        let refused = [
+            // Profile 0 and 5, and the mask of a fifth profile.
+            "20 00 00 01 00",
+            "20 00 00 01 05",
+            "20 00 00 02 01 01",
+            "20 01 00 01 10",
+            "20 01 00 02 0f 00",
+            // A setting without a profile, and in one that does not exist.
+            "20 07 00 02 0f 00",
+            "20 07 50 02 0f 00",
+            // One past the last value, and the wrong length.
+            "20 03 10 01 03",
+            "20 05 10 04 65 ff ff ff",
+            "20 05 10 03 64 ff ff",
+            "20 06 10 01 02",
+            "20 07 10 02 00 00",
+            "20 07 10 02 58 02",
+            "20 07 10 01 0f",
+            "20 08 10 01 02",
+            "20 10 10 01 05",
+            // Buttons: number, mode, the two zeros, and each part of a target.
+            "20 09 10 07 00 ff 00 00 ff ff ff",
+            "20 09 10 07 06 ff 00 00 ff ff ff",
+            "20 09 10 07 01 41 00 00 ff ff ff",
+            "20 09 10 07 01 ff 01 00 ff ff ff",
+            "20 09 10 07 01 40 00 00 00 06 00",
+            "20 09 10 07 01 40 00 00 00 01 ff",
+            "20 09 10 07 01 40 00 00 02 cd 01",
+            "20 09 10 07 01 40 00 00 03 00 00",
+            // Save: a fourth part, a short one, a bad mode and a bad target,
+            // and each setting one past its last value.
+            "20 50 13 01 00",
+            "20 50 10 0a 05 00 00 0f 00 00 64 ff ff ff",
+            "20 50 10 0a 00 02 00 0f 00 00 64 ff ff ff",
+            "20 50 10 0a 00 00 03 0f 00 00 64 ff ff ff",
+            "20 50 10 0a 00 00 00 58 02 00 64 ff ff ff",
+            "20 50 10 0a 00 00 00 0f 00 02 64 ff ff ff",
+            "20 50 10 0a 00 00 00 0f 00 00 65 ff ff ff",
+            "20 50 10 09 04 01 02 57 02 01 64 ff ff",
+            "20 50 11 05 ff 00 40 ff 01",
+            "20 50 12 0f ff ff ff ff ff ff 00 09 00 ff ff ff ff ff ff",
+            // Dongle pairing, firmware update, and one that is in no table.
+            "20 04 00 01 01",
+            "20 6e 00 01 01",
+            "20 51 10 01 01",
+        ];
+        let mouse = FakeMouse::new(FakeState::new(Link::Wired));
+        for request in taken {
+            assert!(takes(&mouse, request), "{request}");
+        }
+        for request in refused {
+            assert!(!takes(&mouse, request), "{request}");
+        }
+
+        // A name: its length, then that many characters.
+        assert!(takes(&mouse, &name("10 01 40")));
+        assert!(!takes(&mouse, &name("10 01 41")));
+        assert!(!takes(&mouse, &name("10 02 01 00")));
+        assert!(takes(&mouse, &name("10 01 02")));
+        assert!(takes(&mouse, &name("11 02 41 00 00 00 e6 97 a5")));
+        assert_eq!(mouse.state().profiles[0].name, "A日");
+        // Characters with no length before them, more than announced, for
+        // another profile, not UTF-8, and in a sixth part.
+        assert!(!takes(&mouse, &name("11 01 41")));
+        for part in ["11 02 41 00 00 00 41", "21 01 41", "11 01 ff", "16 01 41"] {
+            assert!(takes(&mouse, &name("10 01 01")));
+            assert!(!takes(&mouse, &name(part)), "{part}");
+        }
+        assert_eq!(mouse.state().profiles[0].name, "A日");
     }
 }
