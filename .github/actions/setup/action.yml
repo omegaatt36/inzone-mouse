@@ -1,5 +1,5 @@
 name: Set up
-description: System packages and the Rust toolchain that every CI job needs.
+description: System packages, the Rust toolchain and cached dependencies for a CI job.
 runs:
   using: composite
   steps:
@@ -14,3 +14,8 @@ runs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: rustfmt, clippy
+    # Keeps what dependencies build to, one cache a job. The workspace's own
+    # crates are left out and always built again. A new Cargo.lock or Rust
+    # version starts over. Before 2.9.2 it did not know where Cargo 1.100
+    # puts its files.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

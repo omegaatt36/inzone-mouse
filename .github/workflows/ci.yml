@@ -11,6 +11,11 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+env:
+  # Without debug info there is less to build, link and cache. A failing test
+  # still names its file and line; only backtraces lose theirs.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 # Clippy, the tests and the program each build GPUI in their own way and share
 # almost nothing, so they run side by side.
 jobs:
