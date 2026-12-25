@@ -160,6 +160,11 @@ impl FakeMouse {
         self.sent.borrow().clone()
     }
 
+    /// How long the host has waited so far, on the fake's own clock.
+    pub fn clock(&self) -> Duration {
+        self.now.get()
+    }
+
     pub fn push_notification(&self, frame: Frame) {
         self.state
             .borrow_mut()
