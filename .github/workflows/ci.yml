@@ -5,25 +5,38 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request stops the run it replaces. Runs on main each get
+# their own group, so every commit there is checked to the end.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+# Clippy, the tests and the program each build GPUI in their own way and share
+# almost nothing, so they run side by side.
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: cargo fmt --all --check
+      - run: tools/check-boundaries.sh
+      - run: cargo clippy --all-targets -- -D warnings
+
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install build deps (hidapi, GPUI) and Xvfb
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libudev-dev pkg-config \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
-            xvfb x11-utils mesa-vulkan-drivers
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - uses: ./.github/actions/setup
       - run: cargo test --all
-      - run: tools/check-boundaries.sh
+
+  # The tests build inzone-gui with GPUI's test support. This is the only job
+  # that builds it the way it is installed.
+  window:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
       - name: Open the GUI window on a virtual display
         run: |
           cargo build -p inzone-gui
