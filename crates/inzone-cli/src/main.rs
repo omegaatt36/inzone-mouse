@@ -814,7 +814,11 @@ fn hex_or_dash(b: Option<u8>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use inzone_core::frame::FRAME_LEN;
     use inzone_transport::fake::FakeState;
+    use inzone_transport::{Port, PortError};
 
     use super::*;
 
@@ -897,6 +901,65 @@ mod tests {
         let err = set(&mouse, None, &what, true, &permit).unwrap_err();
         assert!(err.to_string().contains("nothing was sent"), "{err}");
         assert_eq!(mouse.back_up().unwrap(), before);
+    }
+
+    #[test]
+    fn a_new_colour_keeps_the_brightness() {
+        let mut state = FakeState::new(Link::Wired);
+        state.profiles[1].function[6] = 35;
+        let mouse = FakeMouse::mouse_with(state).allow_writes().boxed();
+        let colour = |brightness| SetWhat::Led {
+            color: "010203".into(),
+            brightness,
+        };
+        let led = || {
+            let answer = mouse.get(GetIndex::ProfileFunction, 2).unwrap();
+            read::profile_function(&answer).unwrap().led
+        };
+        run(&mouse, colour(None), false, false).unwrap();
+        assert_eq!(led(), args::led("010203", 35).unwrap());
+        run(&mouse, colour(Some(60)), false, false).unwrap();
+        assert_eq!(led(), args::led("010203", 60).unwrap());
+    }
+
+    /// Takes every polling rate, but goes no higher than 1000 Hz.
+    struct CapsPollingRate(Box<dyn Port>);
+
+    impl Port for CapsPollingRate {
+        fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError> {
+            let mut frame = *frame;
+            // Set polling rate, and part 0 of a save.
+            if matches!(frame[..2], [0x20, 0x10 | 0x50]) && frame[2] & 0x0f == 0 {
+                frame[4] = frame[4].min(1);
+            }
+            self.0.write(&frame)
+        }
+
+        fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PortError> {
+            self.0.read(timeout)
+        }
+    }
+
+    #[test]
+    fn a_restore_that_did_not_take_is_an_error() {
+        let mut state = FakeState::new(Link::Wired);
+        state.profiles[2].function[0] = 3;
+        let kept = Kept {
+            path: "x.json".into(),
+            backup: FakeMouse::mouse_with(state).back_up().unwrap(),
+        };
+        let permit = Permit {
+            write: true,
+            no_left_click: false,
+            store: None,
+        };
+        let mouse = FakeMouse::mouse(Link::Wired).allow_writes().boxed();
+        let caps = mouse.map_port(CapsPollingRate).boxed();
+        let err = restore(&caps, &kept, true, &permit).unwrap_err();
+        assert!(err.to_string().contains("still differs"), "{err}");
+
+        let mouse = FakeMouse::mouse(Link::Wired).allow_writes().boxed();
+        restore(&mouse, &kept, true, &permit).unwrap();
     }
 
     #[test]

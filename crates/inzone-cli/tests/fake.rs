@@ -54,6 +54,58 @@ fn set_without_allow_write_only_prints() {
     assert!(out.contains("20 07 10 02 1f 00"), "{out}");
 }
 
+/// Every setting, with the bytes worked out by hand from the tables in
+/// docs/protocol.md. The fake mouse starts with all four profiles enabled and
+/// the LED at full brightness.
+#[test]
+fn every_set_command_gives_the_bytes_in_the_doc() {
+    for (args, bytes) in [
+        // Index, profile in the high nibble, length, data.
+        ("dpi 100", "20 07 20 02 01 00"),
+        ("dpi 1600", "20 07 20 02 1f 00"),
+        ("dpi 30000", "20 07 20 02 57 02"),
+        ("polling-rate 500", "20 10 20 01 00"),
+        ("polling-rate 1000", "20 10 20 01 01"),
+        ("polling-rate 2000", "20 10 20 01 02"),
+        ("polling-rate 4000", "20 10 20 01 03"),
+        ("polling-rate 8000", "20 10 20 01 04"),
+        ("lift-off short", "20 03 20 01 00"),
+        ("lift-off middle", "20 03 20 01 01"),
+        ("lift-off long", "20 03 20 01 02"),
+        ("motion-sync on", "20 08 20 01 01"),
+        ("motion-sync off", "20 08 20 01 00"),
+        ("angle-snap on", "20 06 20 01 01"),
+        ("angle-snap off", "20 06 20 01 00"),
+        ("led ff8001", "20 05 20 04 64 ff 80 01"),
+        ("led ff8001 --brightness 40", "20 05 20 04 28 ff 80 01"),
+        ("button left default", "20 09 20 07 01 ff 00 00 ff ff ff"),
+        ("button right off", "20 09 20 07 02 00 00 00 ff ff ff"),
+        (
+            "button middle mouse:side1",
+            "20 09 20 07 03 40 00 00 00 04 00",
+        ),
+        (
+            "button side1 key:ctrl+f13",
+            "20 09 20 07 04 40 00 00 01 01 68",
+        ),
+        (
+            "button side2 media:stop",
+            "20 09 20 07 05 40 00 00 02 b7 00",
+        ),
+        // One mask for all profiles: 2 goes off and 1, 3 and 4 stay.
+        ("profile-enable on", "20 01 00 01 0f"),
+        ("profile-enable off", "20 01 00 01 0d"),
+        ("active-profile 3", "20 00 00 01 03"),
+    ] {
+        let base = "--fake dongle set --profile 2";
+        let line = format!("{base} {args}");
+        let (ok, out) = inzone(&line.split(' ').collect::<Vec<_>>());
+        assert!(ok, "{args}: {out}");
+        let shown: Vec<_> = out.lines().skip(1).collect();
+        assert_eq!(shown, [format!("  {bytes}")], "{args}");
+    }
+}
+
 #[test]
 fn set_with_allow_write_and_save() {
     let (ok, out) = inzone(&[
@@ -205,6 +257,32 @@ fn a_write_backs_the_mouse_up_and_a_preview_does_not() {
     let (ok, out) = inzone_in(other.path(), &none);
     assert!(ok && !out.contains("backup made"), "{out}");
     assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn save_and_restore_back_the_mouse_up_too() {
+    let other = tempfile::tempdir().unwrap();
+    let (ok, out) = inzone_in(other.path(), &["--fake", "wired", "backup"]);
+    assert!(ok, "{out}");
+    let file = out.trim().to_owned();
+    // 800 DPI in profile 1 becomes 1600, so that there is something to restore.
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replacen("0f 00", "1f 00", 1)).unwrap();
+
+    for command in [&["save"][..], &["restore", &file]] {
+        for (flags, made) in [
+            (&[][..], 0),
+            (&["--allow-write"], 1),
+            (&["--allow-write", "--no-backup"], 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let args = [&["--fake", "wired"], command, flags].concat();
+            let (ok, out) = inzone_in(dir.path(), &args);
+            assert!(ok, "{args:?}: {out}");
+            assert_eq!(out.contains("not sent"), flags.is_empty(), "{args:?}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), made, "{args:?}");
+        }
+    }
 }
 
 #[test]

@@ -197,4 +197,74 @@ mod tests {
         assert!(button_action("key:hyper+a").is_err());
         assert!(button_action("macro:1").is_err());
     }
+
+    /// Against the keyboard page of the HID usage tables, not our own code.
+    #[test]
+    fn key_names() {
+        let usage = |key: &str| match button_action(&format!("key:{key}")).unwrap().1 {
+            Some(KeyAction::Keyboard {
+                modifiers: 0,
+                usage,
+            }) => usage,
+            other => panic!("{key} gave {other:?}"),
+        };
+        for (key, expected) in [
+            ("enter", 0x28),
+            ("esc", 0x29),
+            ("backspace", 0x2a),
+            ("tab", 0x2b),
+            ("space", 0x2c),
+            ("a", 0x04),
+            ("m", 0x10),
+            ("z", 0x1d),
+            ("1", 0x1e),
+            ("2", 0x1f),
+            ("9", 0x26),
+            ("0", 0x27),
+            ("f", 0x09),
+            ("f1", 0x3a),
+            ("f2", 0x3b),
+            ("f12", 0x45),
+            ("f13", 0x68),
+            ("f24", 0x73),
+            // A raw usage, as hex or decimal.
+            ("0x2c", 0x2c),
+            ("44", 0x2c),
+        ] {
+            assert_eq!(usage(key), expected, "{key}");
+        }
+        for key in ["", "A", "f0", "f25", "0x100", "256", "home"] {
+            assert!(button_action(&format!("key:{key}")).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn modifier_names() {
+        for (names, bit) in [
+            (&["ctrl", "lctrl"][..], 0x01),
+            (&["shift", "lshift"], 0x02),
+            (&["alt", "lalt"], 0x04),
+            (&["gui", "lgui", "win", "cmd"], 0x08),
+            (&["rctrl"], 0x10),
+            (&["rshift"], 0x20),
+            (&["ralt"], 0x40),
+            (&["rgui"], 0x80),
+        ] {
+            for name in names {
+                assert_eq!(
+                    button_action(&format!("key:{name}+a")).unwrap().1,
+                    Some(KeyAction::Keyboard {
+                        modifiers: bit,
+                        usage: 0x04
+                    }),
+                    "{name}"
+                );
+            }
+        }
+        // Naming one twice does not switch it off again.
+        assert_eq!(
+            button_action("key:ctrl+lctrl+a").unwrap(),
+            button_action("key:ctrl+a").unwrap()
+        );
+    }
 }
