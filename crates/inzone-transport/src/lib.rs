@@ -205,7 +205,10 @@ impl<P: Port> Mouse<P> {
         self.link
     }
 
-    pub fn port(&self) -> &P {
+    /// Only for tests: whoever has the port can write to the mouse without
+    /// asking [`Mouse::set`].
+    #[cfg(test)]
+    fn port(&self) -> &P {
         &self.port
     }
 

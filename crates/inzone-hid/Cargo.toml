@@ -11,3 +11,6 @@ inzone-core.workspace = true
 inzone-transport.workspace = true
 hidapi.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true
