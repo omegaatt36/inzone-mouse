@@ -41,6 +41,7 @@ use inzone_core::read::{BatteryLevel, KeyAction, Led, Model, Notification, BUTTO
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot, DPI_STEP, MAX_DPI, MIN_DPI};
 use inzone_core::write::{self, MAX_PROFILE_NAME_CHARS};
 use inzone_picture::Camera;
+use inzone_transaction::Keep;
 use inzone_transport::AnyMouse;
 
 use crate::backups::{BackupsEvent, BackupsPage};
@@ -1007,9 +1008,14 @@ impl SettingsView {
             settings: has_settings.then(|| self.draft()).flatten(),
             meta: self.draft_meta(),
         };
-        self.run_write(slot, Some(applied), window, cx, move |d, allowed| {
-            device::apply(d, allowed, slot, &frames, enable, save)
-        });
+        self.run_write(
+            slot,
+            Some(applied),
+            Keep::Restorable,
+            window,
+            cx,
+            move |d, allowed| device::apply(d, allowed, slot, &frames, enable, save),
+        );
     }
 
     /// Makes the profile on show the one in use. What counts for the left
@@ -1022,9 +1028,14 @@ impl SettingsView {
     }
 
     fn send_activate(&mut self, slot: ProfileSlot, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_write(slot, None, window, cx, move |d, allowed| {
-            device::activate(d, allowed, slot)
-        });
+        self.run_write(
+            slot,
+            None,
+            Keep::Restorable,
+            window,
+            cx,
+            move |d, allowed| device::activate(d, allowed, slot),
+        );
     }
 
     /// Puts all four profiles back to how a backup has them. Changes that are
@@ -1046,7 +1057,7 @@ impl SettingsView {
         let Some(slot) = self.snapshot.as_ref().map(|s| s.slot) else {
             return;
         };
-        self.run_write(slot, None, window, cx, move |d, allowed| {
+        self.run_write(slot, None, Keep::AsIs, window, cx, move |d, allowed| {
             device::restore(d, allowed, &kept.backup)
         });
     }
@@ -1073,6 +1084,7 @@ impl SettingsView {
         &mut self,
         slot: ProfileSlot,
         applied: Option<Applied>,
+        keep: Keep,
         window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&AnyMouse, bool) -> anyhow::Result<Outcome> + Send + 'static,
@@ -1081,7 +1093,7 @@ impl SettingsView {
         let allowed = device.writes_allowed();
         let store = self.store.clone();
         let write = cx.background_spawn(async move {
-            device.write(move |d| device::backed_up(d, allowed, &store, f))
+            device.write(move |d| device::backed_up(d, allowed, &store, keep, f))
         });
         self.busy = true;
         self._job = Some(cx.spawn_in(window, async move |this, cx| {

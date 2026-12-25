@@ -3863,6 +3863,7 @@ dependencies = [
  "inzone-backup",
  "inzone-core",
  "inzone-transport",
+ "proptest",
  "tempfile",
 ]
 

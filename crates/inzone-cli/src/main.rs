@@ -14,7 +14,7 @@ use inzone_core::read::{self, ButtonMode, KeyAction, BUTTONS};
 use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
 use inzone_core::write;
 use inzone_hid::{DeviceInfo, Hid};
-use inzone_transaction::{self as transaction, Applied, Restored};
+use inzone_transaction::{self as transaction, Applied, Keep, Restored};
 use inzone_transport::fake::FakeMouse;
 use inzone_transport::recording::RecordingPort;
 use inzone_transport::AnyMouse;
@@ -112,7 +112,7 @@ enum Command {
         #[arg(long, global = true)]
         allow_no_left_click: bool,
         /// Send without making a backup first, for when the mouse cannot be
-        /// read.
+        /// read, or holds something that a backup could not put back.
         #[arg(long, global = true)]
         no_backup: bool,
         #[command(subcommand)]
@@ -130,7 +130,7 @@ enum Command {
         #[arg(long)]
         allow_no_left_click: bool,
         /// Send without making a backup first, for when the mouse cannot be
-        /// read.
+        /// read, or holds something that a backup could not put back.
         #[arg(long)]
         no_backup: bool,
     },
@@ -294,6 +294,9 @@ fn main() -> Result<()> {
             let mouse = connection.open(path.as_deref(), false)?;
             let kept = store.keep(&mouse.back_up()?)?;
             println!("{}", kept.path.display());
+            if let Err(err) = kept.backup.check_restorable() {
+                eprintln!("warning: this backup cannot be restored: {err}");
+            }
             Ok(())
         }
         Command::Backups => backups(&connection.store()?),
@@ -415,6 +418,7 @@ fn restore(mouse: &AnyMouse, kept: &Kept, read_first: bool, permit: &Permit) -> 
         permit.write,
         permit.store.as_ref(),
         plan.current.as_ref(),
+        Keep::AsIs,
     )? {
         println!("backup made: {}", before.path.display());
     }
@@ -441,6 +445,7 @@ fn run_write(
         mouse,
         permit.write,
         permit.store.as_ref(),
+        Keep::Restorable,
         |kept| {
             if let Some(kept) = kept {
                 println!("backup made: {}", kept.path.display());

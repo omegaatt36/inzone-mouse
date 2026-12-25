@@ -172,6 +172,13 @@ impl Backup {
             .collect()
     }
 
+    /// Whether this can be put back: all of it makes sense to us, and all of
+    /// it is something we know how to send. The mouse may hold values that
+    /// Sony's web app never sets.
+    pub fn check_restorable(&self) -> Result<(), BackupError> {
+        self.frames_from(None).map(|_| ())
+    }
+
     /// The first profile without a button that left-clicks.
     pub fn without_left_click(&self) -> Option<ProfileSlot> {
         let settings = self.settings().ok()?;

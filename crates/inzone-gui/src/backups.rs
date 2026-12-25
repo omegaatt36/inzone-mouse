@@ -52,13 +52,21 @@ impl EventEmitter<BackupsEvent> for BackupsPage {}
 struct Found {
     listing: Result<Listing, String>,
     now: Result<Backup, String>,
+    /// Why a backup that was just made is no way back.
+    warning: Option<String>,
 }
 
 fn look(device: &DeviceHandle, store: &Store, keep: bool) -> Found {
     let mut now = device
         .read(|d| Ok(d.back_up()?))
         .map_err(|err| format!("{err:#}"));
+    let mut warning = None;
     if keep {
+        warning = now
+            .as_ref()
+            .ok()
+            .and_then(|now| now.check_restorable().err())
+            .map(|err| format!("This backup cannot be restored: {err}"));
         now = now.and_then(|backup| match store.keep(&backup) {
             Ok(_) => Ok(backup),
             Err(err) => Err(err.to_string()),
@@ -67,6 +75,7 @@ fn look(device: &DeviceHandle, store: &Store, keep: bool) -> Found {
     Found {
         listing: store.list().map_err(|err| err.to_string()),
         now,
+        warning,
     }
 }
 
@@ -111,7 +120,7 @@ impl BackupsPage {
             Ok(listing) => (listing, None),
             Err(err) => (Listing::default(), Some(err)),
         };
-        self.error = folder_error.or(mouse_error);
+        self.error = folder_error.or(mouse_error).or(found.warning);
         self.older = listing.kept.len().saturating_sub(SHOWN);
         self.unreadable = listing.unreadable;
         self.rows = listing

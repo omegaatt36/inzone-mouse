@@ -18,7 +18,7 @@ use inzone_core::read::{self, Notification};
 use inzone_core::settings::ProfileSlot;
 use inzone_core::write;
 use inzone_hid::{Hid, OpenError};
-use inzone_transaction::{self as transaction, Applied, Restored};
+use inzone_transaction::{self as transaction, Applied, Keep, Restored};
 use inzone_transport::fake::FakeMouse;
 use inzone_transport::AnyMouse;
 
@@ -266,12 +266,14 @@ pub fn backed_up(
     device: &AnyMouse,
     writes_allowed: bool,
     store: &Store,
+    keep: Keep,
     write: impl FnOnce(&AnyMouse, bool) -> Result<Outcome>,
 ) -> Result<(Outcome, Option<Kept>)> {
     transaction::with_checkpoint(
         device,
         writes_allowed,
         Some(store),
+        keep,
         |_| {},
         || write(device, writes_allowed),
     )
@@ -401,7 +403,11 @@ mod tests {
         let slot = ProfileSlot::new(2).unwrap();
         let before = device.read(|d| Ok(d.back_up()?)).unwrap();
         let (outcome, kept) = device
-            .write(move |d| backed_up(d, true, &store, |d, allowed| activate(d, allowed, slot)))
+            .write(move |d| {
+                backed_up(d, true, &store, Keep::Restorable, |d, allowed| {
+                    activate(d, allowed, slot)
+                })
+            })
             .unwrap();
         assert!(matches!(outcome, Outcome::Sent { .. }));
         let kept = kept.expect("a backup");
@@ -419,7 +425,11 @@ mod tests {
         let device = fake(true);
         let slot = ProfileSlot::new(2).unwrap();
         let err = device
-            .write(move |d| backed_up(d, true, &store, |d, allowed| activate(d, allowed, slot)))
+            .write(move |d| {
+                backed_up(d, true, &store, Keep::Restorable, |d, allowed| {
+                    activate(d, allowed, slot)
+                })
+            })
             .unwrap_err();
         assert!(err.to_string().contains("nothing was sent"), "{err}");
         let snap = device.read(|d| read_snapshot(d, None)).unwrap();
@@ -435,7 +445,11 @@ mod tests {
         let (_, kept) = device
             .write({
                 let store = store.clone();
-                move |d| backed_up(d, false, &store, |d, allowed| activate(d, allowed, slot))
+                move |d| {
+                    backed_up(d, false, &store, Keep::Restorable, |d, allowed| {
+                        activate(d, allowed, slot)
+                    })
+                }
             })
             .unwrap();
         assert_eq!(kept, None);
