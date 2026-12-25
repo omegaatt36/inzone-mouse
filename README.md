@@ -112,10 +112,11 @@ sent.
 
 Before anything is sent, the settings, names and switches of all four profiles
 go into a new file, unless the newest backup already holds the same. If that
-fails, nothing is sent; `--no-backup` goes on without it. `restore` sends only
-what differs, saves the changed profiles to onboard memory, and then reads the
-mouse again to check. It makes a backup first too, so running it twice brings
-you back to where you were.
+fails, or the mouse holds something that could not be put back later, such as a
+key Sony's web app does not offer, nothing is sent; `--no-backup` goes on
+without it. `restore` sends only what differs, saves the changed profiles to
+onboard memory, and then reads the mouse again to check. It makes a backup first
+too, so running it twice brings you back to where you were.
 
 The files are in `~/.local/share/inzone-mouse/backups` on Linux and
 `~/Library/Application Support/inzone-mouse/backups` on macOS, or wherever

@@ -37,6 +37,7 @@ anyhow = "1"
 dirs = "6"
 jiff = "1.1"
 tempfile = "3"
+proptest = { version = "1", default-features = false, features = ["std"] }
 # Exact pin: GPUI Kit 1.x is built against GPUI =0.3.0, which is pre-1.0 and
 # breaks its API between minor releases. GPUI Kit brings GPUI, its platform
 # layer (with x11 and wayland) and the component library as one dependency.
