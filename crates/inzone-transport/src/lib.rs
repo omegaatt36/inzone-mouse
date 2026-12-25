@@ -34,10 +34,11 @@ const SEND_GAP: Duration = Duration::from_millis(40);
 /// How long to wait for an answer before sending again. Matches the web app.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTEMPTS: u32 = 3;
-/// How long nothing may come after a resend before the next request goes out.
-/// A mouse that is slow rather than deaf answers every copy of the request,
-/// one `ANSWER_TIMEOUT` plus one `SEND_GAP` apart.
-const QUIET_AFTER_RESEND: Duration = Duration::from_millis(1500);
+/// How long an answer may still be on its way. A mouse that is slow rather
+/// than deaf answers every copy of a request, so after sending one again the
+/// next request waits until all answers are in or this long nothing came.
+/// An answer later than this can pass for the answer to another request.
+const LATEST_ANSWER: Duration = Duration::from_secs(3);
 /// Most reports thrown away in one go, so that a device that never stops
 /// sending cannot hold up a request forever. Linux queues 64 per open device.
 const MAX_DISCARDED: usize = 64;
@@ -256,8 +257,9 @@ impl<P: Port> Mouse<P> {
     ///
     /// An answer names its command and index but not which request it belongs
     /// to, so one left over from an earlier request would pass for the answer
-    /// to a similar one, such as the next part of a save. Whatever is still
-    /// waiting or on its way is therefore thrown away.
+    /// to a similar one, such as the next part of a save or the same setting
+    /// of another profile. Whatever is still waiting or on its way is therefore
+    /// thrown away, also after giving up.
     fn exchange(
         &self,
         request: &Frame,
@@ -268,7 +270,7 @@ impl<P: Port> Mouse<P> {
 
         for attempt in 1..=ATTEMPTS {
             thread::sleep(self.send_gap);
-            self.discard_until_quiet_for(Duration::ZERO);
+            self.discard_waiting();
             self.port.write(&encoded).map_err(|err| {
                 self.port_failed.set(true);
                 TransportError::Write(err)
@@ -276,11 +278,16 @@ impl<P: Port> Mouse<P> {
             let Some(answer) = self.collect(request, &done, &mut ignored).transpose() else {
                 continue;
             };
-            if attempt > 1 {
-                self.discard_until_quiet_for(QUIET_AFTER_RESEND);
-            }
+            // Every earlier copy may have an answer coming, as long as this one.
+            let owed = match &answer {
+                Ok(frames) => frames.len() * (attempt as usize - 1),
+                Err(_) if attempt > 1 => usize::MAX,
+                Err(_) => 0,
+            };
+            self.discard_late_answers(request, owed);
             return answer;
         }
+        self.discard_late_answers(request, usize::MAX);
         Err(TransportError::Timeout(ignored))
     }
 
@@ -309,9 +316,7 @@ impl<P: Port> Mouse<P> {
             };
             if !frame.answers(request) {
                 if frame.is_notification() {
-                    if let Ok(Some(notif)) = read::notification(&frame) {
-                        self.notifications.borrow_mut().push_back(notif);
-                    }
+                    self.keep_notification(&frame);
                 } else {
                     ignored.add(&raw);
                 }
@@ -353,21 +358,44 @@ impl<P: Port> Mouse<P> {
         }
     }
 
-    /// Throws away reports until none has come for `quiet`, preserving any
-    /// `0x99` notifications in the queue. A read error is left for the next
-    /// request to run into.
-    fn discard_until_quiet_for(&self, quiet: Duration) {
+    /// Throws away the reports that are there already, but keeps any `0x99`
+    /// notification among them. A read error is left for the next request to
+    /// run into.
+    fn discard_waiting(&self) {
         for _ in 0..MAX_DISCARDED {
-            let Ok(Some(raw)) = self.port.read(quiet) else {
+            let Ok(Some(raw)) = self.port.read(Duration::ZERO) else {
                 return;
             };
             if let Ok(frame) = Frame::decode(&raw) {
-                if frame.is_notification() {
-                    if let Ok(Some(notif)) = read::notification(&frame) {
-                        self.notifications.borrow_mut().push_back(notif);
-                    }
-                }
+                self.keep_notification(&frame);
             }
+        }
+    }
+
+    /// Waits for `owed` more answers to `request` and throws them away. Stops
+    /// waiting once none can be on its way any more.
+    fn discard_late_answers(&self, request: &Frame, mut owed: usize) {
+        for _ in 0..MAX_DISCARDED {
+            if owed == 0 {
+                return;
+            }
+            let Ok(Some(raw)) = self.port.read(LATEST_ANSWER) else {
+                return;
+            };
+            let Ok(frame) = Frame::decode(&raw) else {
+                continue;
+            };
+            if frame.answers(request) {
+                owed -= 1;
+            } else {
+                self.keep_notification(&frame);
+            }
+        }
+    }
+
+    fn keep_notification(&self, frame: &Frame) {
+        if let Ok(Some(notif)) = read::notification(frame) {
+            self.notifications.borrow_mut().push_back(notif);
         }
     }
 
@@ -448,15 +476,20 @@ impl<P: Port> Mouse<P> {
     /// Reads a profile name. The first answer (part 0) holds the length in
     /// characters; the name follows in parts 1.. of up to 15 characters each.
     pub fn profile_name(&self, profile: u8) -> Result<String, TransportError> {
-        let expected = |frames: &[Frame]| -> Option<usize> {
+        let last_part = |frames: &[Frame]| -> Option<usize> {
             let head = frames.iter().find(|f| f.packet.part() == 0)?;
             let len = usize::from(read::profile_name_len(&head.data).ok()?);
-            Some(1 + len.div_ceil(15))
+            Some(len.div_ceil(15))
         };
+        // Counting frames is not enough: after a resend, parts of two answers
+        // can come mixed.
         let mut frames = self.get_until(GetIndex::ProfileName, profile, |got| {
-            expected(got).is_some_and(|want| got.len() >= want)
+            last_part(got).is_some_and(|last| {
+                (0..=last).all(|part| got.iter().any(|f| usize::from(f.packet.part()) == part))
+            })
         })?;
         frames.sort_by_key(|f| f.packet.part());
+        frames.dedup_by_key(|f| f.packet.part());
         let mut name = String::new();
         for f in frames.iter().filter(|f| f.packet.part() > 0) {
             name.push_str(&read::profile_name_chunk(&f.data)?);
@@ -470,6 +503,8 @@ mod tests {
     use inzone_core::frame::GetIndex;
     use inzone_core::profile::ButtonChoice;
     use inzone_core::read::{self, BatteryLevel, Model};
+
+    use proptest::prelude::*;
 
     use super::*;
     use crate::fake::{FakeMouse, FakeState, Fault};
@@ -707,6 +742,130 @@ mod tests {
             mouse.set(&frames),
             Err(TransportError::Rejected(RejectedField::Data))
         ));
+    }
+
+    #[test]
+    fn an_answer_after_giving_up_is_not_taken_for_the_next_one() {
+        let lost = Some(Fault::Lost);
+        let mouse = faulty([lost.clone(), lost, Some(TOO_LATE)]);
+        assert!(mouse.get(GetIndex::ProfileFunction, 1).is_err());
+        let data = mouse.get(GetIndex::ProfileFunction, 2).unwrap();
+        assert_eq!(read::profile_function(&data).unwrap().dpi.get(), 1600);
+    }
+
+    /// Both answers are 1.4 s late: the second is in 2.4 s after the start,
+    /// and there is nothing left to wait for.
+    #[test]
+    fn waiting_ends_with_the_last_answer() {
+        let mouse = faulty([Some(TOO_LATE), Some(TOO_LATE)]);
+        mouse.get(GetIndex::Battery, 0).unwrap();
+        let took = mouse.port().clock();
+        assert!(took < Duration::from_millis(2500), "{took:?}");
+    }
+
+    /// The first answer loses its last part, so the parts of two answers are
+    /// read as one.
+    #[test]
+    fn a_name_whose_parts_came_twice_is_whole() {
+        struct Parts(Cell<u8>, RefCell<VecDeque<Option<Vec<u8>>>>);
+        impl Port for Parts {
+            fn write(&self, _: &[u8; FRAME_LEN]) -> Result<(), PortError> {
+                let part = |n: u8, c: u8| {
+                    let len = [1, 15, 1][usize::from(n)];
+                    let mut raw = vec![0; FRAME_LEN];
+                    raw[..4].copy_from_slice(&[0xa0, 0x02, 0x10 + n, len]);
+                    if n == 0 {
+                        raw[4] = 16;
+                    } else {
+                        raw[4..]
+                            .chunks_mut(4)
+                            .take(len.into())
+                            .for_each(|s| s[0] = c);
+                    }
+                    Some(raw)
+                };
+                let whole = [part(0, 0), part(1, b'a'), part(2, b'b')];
+                let mut out = self.1.borrow_mut();
+                self.0.set(self.0.get() + 1);
+                if self.0.get() == 1 {
+                    // Part 0, a pause, part 1, and no part 2.
+                    let [head, first, _] = whole;
+                    out.extend([head, None, first]);
+                } else {
+                    out.extend(whole);
+                }
+                Ok(())
+            }
+            fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PortError> {
+                let mut out = self.1.borrow_mut();
+                // What is on its way is not there yet.
+                if timeout.is_zero() {
+                    return Ok(None);
+                }
+                Ok(out.pop_front().flatten())
+            }
+        }
+        let parts = Parts(Cell::new(0), RefCell::default());
+        let mouse = Mouse::new(parts, "parts", None).with_send_gap(Duration::ZERO);
+        assert_eq!(mouse.profile_name(1).unwrap(), "a".repeat(15) + "b");
+    }
+
+    fn fault() -> impl Strategy<Value = Option<Fault>> {
+        let latest = LATEST_ANSWER.as_millis() as u64;
+        prop_oneof![
+            4 => Just(None),
+            2 => (0..latest).prop_map(|ms| Some(Fault::Late(Duration::from_millis(ms)))),
+            1 => Just(Some(Fault::Lost)),
+            1 => Just(Some(Fault::Refused(4))),
+            1 => prop::collection::vec(any::<u8>(), 0..=FRAME_LEN + 1)
+                .prop_map(|raw| Some(Fault::Garbage(raw))),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        /// However late, lost, refused or garbled the answers are, one that is
+        /// taken belongs to the request.
+        #[test]
+        fn a_read_gives_the_right_answer_or_none(
+            faults in prop::collection::vec(fault(), 12),
+            reads in prop::collection::vec((1..=4u8, any::<bool>()), 8),
+        ) {
+            let truth = FakeMouse::mouse(Link::Wired);
+            let mouse = faulty(faults);
+            for (p, name) in reads {
+                if name {
+                    if let Ok(name) = mouse.profile_name(p) {
+                        prop_assert_eq!(name, truth.profile_name(p).unwrap());
+                    }
+                } else if let Ok(data) = mouse.get(GetIndex::ProfileFunction, p) {
+                    prop_assert_eq!(data, truth.get(GetIndex::ProfileFunction, p).unwrap());
+                }
+            }
+        }
+
+        /// A save that reports success is on the mouse, all three parts.
+        #[test]
+        fn a_save_is_reported_done_only_if_it_is(
+            faults in prop::collection::vec(fault(), 10),
+        ) {
+            let slot = ProfileSlot::new(2).unwrap();
+            let function = read::profile_function(&[4, 1, 2, 99, 0, 0, 7, 1, 2, 3]).unwrap();
+            let mut targets = [KeyAction::None; 5];
+            targets[3] = KeyAction::Media(0xcd);
+            let mut modes = [ButtonMode::Off; 5];
+            modes[3] = ButtonMode::Remapped;
+            let frames = write::save_profile(slot, &function, &modes, &targets).unwrap();
+            let mouse = faulty(faults);
+            if mouse.set(&frames).is_ok() {
+                let state = mouse.port().state();
+                let held = &state.profiles[1];
+                prop_assert_eq!(held.function, [4, 1, 2, 99, 0, 0, 7, 1, 2, 3]);
+                prop_assert_eq!(held.button_modes, [0, 0, 0, 0x40, 0]);
+                prop_assert_eq!(&held.remap[9..12], &[2, 0xcd, 0]);
+            }
+        }
     }
 
     #[test]

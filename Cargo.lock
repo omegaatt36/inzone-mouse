@@ -3872,6 +3872,7 @@ name = "inzone-transport"
 version = "0.0.1"
 dependencies = [
  "inzone-core",
+ "proptest",
  "thiserror 2.0.21",
 ]
 

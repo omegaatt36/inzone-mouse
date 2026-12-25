@@ -9,3 +9,6 @@ rust-version.workspace = true
 [dependencies]
 inzone-core.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
