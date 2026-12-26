@@ -489,7 +489,7 @@ fn send(
             print_preview(&frames);
             if let (true, Some(slot)) = (then_save, save) {
                 println!(
-                    "then save profile {} (built from what the mouse reports after the change)",
+                    "then save profile {} (built from the mouse's current settings with this change)",
                     slot.get()
                 );
             }

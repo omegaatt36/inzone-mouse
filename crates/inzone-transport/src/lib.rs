@@ -446,7 +446,20 @@ impl<P: Port> Mouse<P> {
     /// The requests that store a profile in onboard memory, built from what
     /// the mouse reports now. Send them after the changes they should store.
     pub fn save_frames(&self, slot: ProfileSlot) -> Result<Vec<Frame>, TransportError> {
-        let s = self.settings(slot)?;
+        self.save_frames_with(slot, &[])
+    }
+
+    /// The requests that store a profile in onboard memory, built from what
+    /// the mouse reports now with `pending` single-setting frames folded in.
+    pub fn save_frames_with(
+        &self,
+        slot: ProfileSlot,
+        pending: &[Frame],
+    ) -> Result<Vec<Frame>, TransportError> {
+        let mut s = self.settings(slot)?;
+        for frame in pending {
+            s.apply_frame(slot, frame)?;
+        }
         Ok(write::save_profile(
             slot,
             &s.function,

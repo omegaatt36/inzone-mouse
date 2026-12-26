@@ -294,7 +294,7 @@ pub fn restore(device: &AnyMouse, writes_allowed: bool, backup: &Backup) -> Resu
 
 /// Sends `frames`, then turns the profile on or off if `enable` says so, and,
 /// when `save` is set, sends the three-part save built from what the mouse
-/// reports afterwards, the same way `inzone set --save` does.
+/// reports with `frames` folded in, the same way `inzone set --save` does.
 /// With writes locked nothing is sent and the frames come back for display.
 pub fn apply(
     device: &AnyMouse,
@@ -379,6 +379,30 @@ mod tests {
     #[test]
     fn unlocked_apply_sends_and_saves() {
         let device = fake(true);
+        let slot = ProfileSlot::new(2).unwrap();
+        let frame = write::dpi(slot, Dpi::new(2400).unwrap());
+        let outcome = device
+            .write(move |d| apply(d, true, slot, &[frame], None, true))
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Sent {
+                frames: 4,
+                saved: true
+            }
+        );
+        let snap = device.read(move |d| read_snapshot(d, Some(slot))).unwrap();
+        assert_eq!(snap.settings.unwrap().function.dpi.get(), 2400);
+    }
+
+    #[test]
+    fn unlocked_apply_saves_when_single_sets_do_not_update_readback() {
+        let mut state = FakeState::new(Link::Wired);
+        state.single_sets_update_readback = false;
+        let device = DeviceHandle::spawn_with(
+            Box::new(move || Ok(FakeMouse::mouse_with(state.clone()).boxed())),
+            true,
+        );
         let slot = ProfileSlot::new(2).unwrap();
         let frame = write::dpi(slot, Dpi::new(2400).unwrap());
         let outcome = device

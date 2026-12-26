@@ -84,7 +84,8 @@ pub enum Applied {
 }
 
 /// Executes a prepared list after the caller has checkpointed (if required).
-/// Save frames are built from the read-back settings, never the stale draft.
+/// Save frames are built from the read-back settings with `frames` folded in,
+/// so single-setting writes that do not update `get` readback are still saved.
 /// An error is returned without restarting any part of the transaction.
 pub fn apply(
     device: &AnyMouse,
@@ -101,7 +102,7 @@ pub fn apply(
     device.set(frames)?;
     let save_frames = if let Some(slot) = save {
         device
-            .save_frames(slot)
+            .save_frames_with(slot, frames)
             .and_then(|frames| device.set(&frames).map(|()| frames.len()))
             .context("the change was sent, but not saved to onboard memory")?
     } else {
@@ -199,6 +200,59 @@ mod tests {
             || -> Result<()> { panic!("must not send") },
         );
         assert!(result.unwrap_err().to_string().contains("nothing was sent"));
+    }
+
+    #[test]
+    fn save_persists_changes_when_single_sets_do_not_update_readback() {
+        use inzone_core::profile::ButtonChoice;
+        use inzone_core::read::{ButtonMode, KeyAction, Led};
+
+        let mut state = FakeState::new(Link::Wired);
+        state.single_sets_update_readback = false;
+        let device = FakeMouse::mouse_with(state).allow_writes().boxed();
+        let slot = ProfileSlot::new(1).unwrap();
+        let before = device.settings(slot).unwrap();
+        assert_eq!(before.function.dpi.get(), 800);
+
+        let dpi_frame = write::dpi(slot, Dpi::new(1600).unwrap());
+        assert_eq!(
+            apply(&device, true, std::slice::from_ref(&dpi_frame), None).unwrap(),
+            Applied::Sent {
+                frames: 1,
+                save_frames: 0,
+            }
+        );
+        assert_eq!(device.settings(slot).unwrap().function.dpi.get(), 800);
+
+        let led = Led {
+            brightness: 40,
+            red: 0x10,
+            green: 0x20,
+            blue: 0x30,
+        };
+        let action = KeyAction::Media(0xcd);
+        let frames = [
+            dpi_frame,
+            write::led(slot, led).unwrap(),
+            write::button(slot, 5, ButtonMode::Remapped, Some(action)).unwrap(),
+        ];
+        assert_eq!(
+            apply(&device, true, &frames, Some(slot)).unwrap(),
+            Applied::Sent {
+                frames: 3,
+                save_frames: 3,
+            }
+        );
+        let after = device.settings(slot).unwrap();
+        assert_eq!(after.function.dpi.get(), 1600);
+        assert_eq!(after.function.led, led);
+        assert_eq!(after.button(4), ButtonChoice::Remap(action));
+        // Untouched fields stay as the mouse reported them.
+        assert_eq!(after.function.polling_rate, before.function.polling_rate);
+        assert_eq!(after.function.lift_off, before.function.lift_off);
+        for i in 0..4 {
+            assert_eq!(after.button(i), before.button(i));
+        }
     }
 
     #[test]

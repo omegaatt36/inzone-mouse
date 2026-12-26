@@ -1,10 +1,10 @@
 //! One profile's settings as a whole: what differs between two versions of it,
 //! and which requests turn one into the other.
 
-use crate::frame::Frame;
+use crate::frame::{Command, Frame, SetIndex};
 use crate::left_click;
-use crate::read::{ButtonMode, KeyAction, ProfileFunction, BUTTONS};
-use crate::settings::ProfileSlot;
+use crate::read::{self, ButtonMode, DecodeError, KeyAction, Led, ProfileFunction, BUTTONS};
+use crate::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
 use crate::write::{self, EncodeError};
 
 /// One profile's editable settings, as the mouse reports them.
@@ -103,6 +103,100 @@ impl ProfileSettings {
             frames.push(write::button(slot, i as u8 + 1, mode, target)?);
         }
         Ok(frames)
+    }
+
+    /// Applies a single-setting set frame for `slot` to these settings.
+    ///
+    /// Single-setting writes on a real Mouse-A can be acknowledged without
+    /// changing what `get` returns until a profile save is sent, so callers
+    /// building a save fold the sent frames into the settings read from the mouse.
+    ///
+    /// Returns `Ok(true)` if the frame updated a field, or `Ok(false)` for frames
+    /// targeting another profile or commands not stored in `save_profile` (such as
+    /// profile name, enable mask, or active profile).
+    pub fn apply_frame(&mut self, slot: ProfileSlot, frame: &Frame) -> Result<bool, DecodeError> {
+        if frame.command != Command::Set as u8
+            || frame.packet.profile() != slot.get()
+            || frame.packet.part() != 0
+        {
+            return Ok(false);
+        }
+        let d = frame.data.as_slice();
+        match frame.index {
+            x if x == SetIndex::LiftOff as u8 => {
+                read::expect_len("lift-off", d, 1)?;
+                self.function.lift_off = LiftOff::from_wire(d[0])?;
+                Ok(true)
+            }
+            x if x == SetIndex::Led as u8 => {
+                read::expect_len("LED", d, 4)?;
+                if d[0] > 100 {
+                    return Err(DecodeError::Value {
+                        what: "LED brightness",
+                        value: d[0],
+                    });
+                }
+                self.function.led = Led {
+                    brightness: d[0],
+                    red: d[1],
+                    green: d[2],
+                    blue: d[3],
+                };
+                Ok(true)
+            }
+            x if x == SetIndex::AngleSnap as u8 => {
+                read::expect_len("angle snap", d, 1)?;
+                self.function.angle_snap = read::flag("angle snap", d[0])?;
+                Ok(true)
+            }
+            x if x == SetIndex::Dpi as u8 => {
+                read::expect_len("DPI", d, 2)?;
+                self.function.dpi = Dpi::from_wire(d[0], d[1])?;
+                Ok(true)
+            }
+            x if x == SetIndex::MotionSync as u8 => {
+                read::expect_len("motion sync", d, 1)?;
+                self.function.motion_sync = read::flag("motion sync", d[0])?;
+                Ok(true)
+            }
+            x if x == SetIndex::Button as u8 => {
+                read::expect_len("button", d, 7)?;
+                let button = d[0];
+                if !(1..=5).contains(&button) {
+                    return Err(DecodeError::Value {
+                        what: "button",
+                        value: button,
+                    });
+                }
+                let mode = read::button_mode(d[1])?;
+                if d[2] != 0 {
+                    return Err(DecodeError::Value {
+                        what: "button reserved",
+                        value: d[2],
+                    });
+                }
+                if d[3] != 0 {
+                    return Err(DecodeError::Value {
+                        what: "button reserved",
+                        value: d[3],
+                    });
+                }
+                let target = read::key_action([d[4], d[5], d[6]])?;
+                let choice = match mode {
+                    ButtonMode::Default => ButtonChoice::Default,
+                    ButtonMode::Off => ButtonChoice::Off,
+                    ButtonMode::Remapped => ButtonChoice::Remap(target),
+                };
+                self.set_button(usize::from(button - 1), choice);
+                Ok(true)
+            }
+            x if x == SetIndex::PollingRate as u8 => {
+                read::expect_len("polling rate", d, 1)?;
+                self.function.polling_rate = PollingRate::from_wire(d[0])?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Carries the edits made on top of `self` over to `fresh`, a newer read
@@ -308,7 +402,148 @@ mod tests {
         all
     }
 
+    #[test]
+    fn apply_frame_updates_single_settings_ignores_others_and_rejects_bad_data() {
+        use crate::frame::Packet;
+
+        let s = slot();
+        let mut current = settings();
+
+        assert_eq!(
+            current.apply_frame(s, &write::lift_off(s, LiftOff::Long)),
+            Ok(true)
+        );
+        assert_eq!(current.function.lift_off, LiftOff::Long);
+
+        let led = Led {
+            brightness: 45,
+            red: 1,
+            green: 2,
+            blue: 3,
+        };
+        assert_eq!(
+            current.apply_frame(s, &write::led(s, led).unwrap()),
+            Ok(true)
+        );
+        assert_eq!(current.function.led, led);
+
+        assert_eq!(
+            current.apply_frame(s, &write::angle_snap(s, true)),
+            Ok(true)
+        );
+        assert!(current.function.angle_snap);
+
+        assert_eq!(
+            current.apply_frame(s, &write::dpi(s, Dpi::new(1600).unwrap())),
+            Ok(true)
+        );
+        assert_eq!(current.function.dpi.get(), 1600);
+
+        assert_eq!(
+            current.apply_frame(s, &write::motion_sync(s, false)),
+            Ok(true)
+        );
+        assert!(!current.function.motion_sync);
+
+        assert_eq!(
+            current.apply_frame(s, &write::polling_rate(s, PollingRate::Hz4000)),
+            Ok(true)
+        );
+        assert_eq!(current.function.polling_rate, PollingRate::Hz4000);
+
+        let media = KeyAction::Media(0xcd);
+        assert_eq!(
+            current.apply_frame(
+                s,
+                &write::button(s, 5, ButtonMode::Remapped, Some(media)).unwrap(),
+            ),
+            Ok(true)
+        );
+        assert_eq!(current.button(4), ButtonChoice::Remap(media));
+
+        assert_eq!(
+            current.apply_frame(s, &write::button(s, 4, ButtonMode::Off, None).unwrap()),
+            Ok(true)
+        );
+        assert_eq!(current.button(3), ButtonChoice::Off);
+
+        assert_eq!(
+            current.apply_frame(s, &write::button(s, 5, ButtonMode::Default, None).unwrap()),
+            Ok(true)
+        );
+        assert_eq!(current.button(4), ButtonChoice::Default);
+
+        // Frames for another profile or not stored in save_profile are ignored.
+        let before_ignored = current;
+        let other = ProfileSlot::new(1).unwrap();
+        assert_eq!(
+            current.apply_frame(s, &write::dpi(other, Dpi::new(3200).unwrap())),
+            Ok(false)
+        );
+        assert_eq!(current.apply_frame(s, &write::active_profile(s)), Ok(false));
+        assert_eq!(
+            current.apply_frame(s, &write::profile_enable([true; 4])),
+            Ok(false)
+        );
+        for f in write::profile_name(s, "FPS").unwrap() {
+            assert_eq!(current.apply_frame(s, &f), Ok(false));
+        }
+        for f in
+            write::save_profile(s, &current.function, &current.modes, &current.targets).unwrap()
+        {
+            assert_eq!(current.apply_frame(s, &f), Ok(false));
+        }
+        assert_eq!(current, before_ignored);
+
+        // Malformed frames return DecodeError.
+        let pkt = Packet::new(s.get(), 0);
+        assert!(current
+            .apply_frame(s, &Frame::set(SetIndex::Dpi, pkt, vec![0x1f]))
+            .is_err());
+        assert!(current
+            .apply_frame(s, &Frame::set(SetIndex::Led, pkt, vec![101, 0, 0, 0]))
+            .is_err());
+        assert!(current
+            .apply_frame(
+                s,
+                &Frame::set(SetIndex::Button, pkt, vec![0, 0xff, 0, 0, 0xff, 0xff, 0xff]),
+            )
+            .is_err());
+        assert!(current
+            .apply_frame(
+                s,
+                &Frame::set(SetIndex::Button, pkt, vec![6, 0xff, 0, 0, 0xff, 0xff, 0xff]),
+            )
+            .is_err());
+        assert!(current
+            .apply_frame(
+                s,
+                &Frame::set(SetIndex::Button, pkt, vec![1, 0xff, 1, 0, 0xff, 0xff, 0xff]),
+            )
+            .is_err());
+        assert!(current
+            .apply_frame(
+                s,
+                &Frame::set(SetIndex::Button, pkt, vec![1, 0xff, 0, 1, 0xff, 0xff, 0xff]),
+            )
+            .is_err());
+    }
+
     proptest! {
+        #[test]
+        fn apply_frame_matches_rebase_for_changed_frames(
+            before in any_settings(),
+            after in any_settings(),
+            fresh in any_settings(),
+        ) {
+            let s = slot();
+            let mut folded = fresh;
+            for frame in before.frames_to(&after, s).unwrap() {
+                prop_assert!(folded.apply_frame(s, &frame).unwrap());
+            }
+            prop_assert_eq!(folded, before.rebase(&after, &fresh));
+        }
+
         #[test]
         fn rebase_keeps_each_edit_and_nothing_else(
             base in any_settings(),
