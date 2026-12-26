@@ -118,7 +118,11 @@ pub fn apply(
 /// checkpoint the same state used for calculating the difference.
 pub struct RestorePlan {
     pub current: Option<Backup>,
+    /// Never empty: every setting is sent, since a change that was not saved
+    /// does not show in `current`.
     pub frames: Vec<Frame>,
+    /// Whether the mouse is known to have all of the backup saved already.
+    pub same: bool,
 }
 
 pub fn plan_restore(device: &AnyMouse, backup: &Backup, read_first: bool) -> Result<RestorePlan> {
@@ -127,8 +131,16 @@ pub fn plan_restore(device: &AnyMouse, backup: &Backup, read_first: bool) -> Res
     } else {
         None
     };
-    let frames = backup.frames_from(current.as_ref())?;
-    Ok(RestorePlan { current, frames })
+    let same = match &current {
+        Some(current) => backup.frames_from(Some(current))?.is_empty(),
+        None => false,
+    };
+    let frames = backup.restore_frames(current.as_ref())?;
+    Ok(RestorePlan {
+        current,
+        frames,
+        same,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,10 +168,13 @@ pub fn restore(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::rc::Rc;
+    use std::time::Duration;
 
     use super::*;
     use inzone_core::{ids::Link, settings::Dpi, write};
     use inzone_transport::fake::{FakeMouse, FakeProfile, FakeState};
+    use inzone_transport::Mouse;
     use proptest::prelude::*;
 
     #[test]
@@ -207,9 +222,7 @@ mod tests {
         use inzone_core::profile::ButtonChoice;
         use inzone_core::read::{ButtonMode, KeyAction, Led};
 
-        let mut state = FakeState::new(Link::Wired);
-        state.single_sets_update_readback = false;
-        let device = FakeMouse::mouse_with(state).allow_writes().boxed();
+        let device = FakeMouse::mouse(Link::Wired).allow_writes().boxed();
         let slot = ProfileSlot::new(1).unwrap();
         let before = device.settings(slot).unwrap();
         assert_eq!(before.function.dpi.get(), 800);
@@ -253,6 +266,40 @@ mod tests {
         for i in 0..4 {
             assert_eq!(after.button(i), before.button(i));
         }
+    }
+
+    /// A change that was not saved does not show in what the mouse reports,
+    /// so a plan made from the difference would leave it.
+    #[test]
+    fn a_restore_undoes_a_change_that_was_never_saved() {
+        use inzone_core::read::ButtonMode;
+
+        let fake = Rc::new(FakeMouse::new(FakeState::new(Link::Wired)));
+        let device = Mouse::new(fake.clone(), "fake", Some(Link::Wired))
+            .with_send_gap(Duration::ZERO)
+            .allow_writes()
+            .boxed();
+        let before = device.back_up().unwrap();
+        let live = fake.live();
+        for slot in ProfileSlot::all().take(2) {
+            let frames = [
+                write::dpi(slot, Dpi::new(3000).unwrap()),
+                write::button(slot, 5, ButtonMode::Off, None).unwrap(),
+            ];
+            apply(&device, true, &frames, None).unwrap();
+        }
+        assert_eq!(device.back_up().unwrap(), before);
+        assert_ne!(fake.live(), live);
+
+        let plan = plan_restore(&device, &before, true).unwrap();
+        assert!(plan.same);
+        assert!(matches!(
+            restore(&device, true, &before, &plan).unwrap(),
+            Restored::Sent { left: 0, .. }
+        ));
+        assert_eq!(fake.live(), live);
+        // Onboard memory was right, so nothing is written to it.
+        assert!(fake.state().saved.is_empty());
     }
 
     #[test]

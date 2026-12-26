@@ -193,24 +193,35 @@ update. Each answer is the `EC AC` ack.
 Per-profile sets put the profile in the packet high nibble (Seen).
 
 The web app sends the single-value sets (3, 5..9, 16) while the user moves a
-control, and sends **save profile** when the user presses Save (Seen). So the
-single sets most likely change the live setting and save profile writes it to
-onboard memory (Inferred).
+control, and sends **save profile** when the user presses Save (Seen).
 
-On a real wired Mouse-A (firmware `1.1.1.0` on Linux), `set` 7 (DPI) was
-acknowledged (`EC AC`), but a following `get` 5 (`profile function`) still
-returned the previous saved DPI until `save profile` (`0x50`) was sent with the
-updated profile function block (each of the three `0x50` parts was acknowledged
-in about 21 ms, after which `get` 5 returned the new DPI). Callers must
-therefore fold pending single-setting changes into the profile bytes before
-sending `save profile`, rather than relying on readback alone. Other
-single-value sets have not been checked yet.
+What a real mouse does with a single-value set (firmware `1.1.1.0`, cable and
+dongle) is this:
+
+- It acknowledges each of them, but `get` 5, 6 and 7 go on answering with what
+  the last save profile stored. A program that builds a save from those answers
+  has to fold in what it has just sent, and cannot learn about changes that were
+  sent before it started.
+- DPI (7) and buttons (9) work at once.
+- The LED (5) keeps its colour until the profile is saved.
+- What lift-off (3), angle snap (6), motion sync (8) and polling rate (16) do
+  before a save has not been measured. Saved, they show in `get`.
+- Switching the mouse off and on brings back the saved DPI. Pulling the cable
+  does not: the mouse goes on running on its battery.
+- Active profile (0), enabled profiles (1) and names (2) show in `get` without a
+  save. Whether they outlast switching the mouse off has not been checked.
+
+Not known: what a single-value set does when it names a profile that is not in
+use, and whether save profile makes the settings in it live if they differ from
+the live ones.
 
 Save profile is three packets with part numbers 0, 1, 2 (Seen):
 
 - part 0: the 10-byte profile function block
 - part 1: the 5 button mode bytes
 - part 2: the 15 bytes of button remap targets
+
+Each part is acknowledged after about 21 ms, a single-value set after about 2 ms.
 
 ### Commands the CLI must never send
 

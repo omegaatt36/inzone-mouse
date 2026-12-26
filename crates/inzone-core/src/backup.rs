@@ -195,21 +195,43 @@ impl Backup {
     /// Without `now` everything is sent. So is every setting of a profile that
     /// `now` cannot make sense of: that may well be why it is being restored.
     pub fn frames_from(&self, now: Option<&Backup>) -> Result<Vec<Frame>, BackupError> {
+        self.frames(now, false)
+    }
+
+    /// Like [`frames_from`](Self::frames_from), but with every setting of all
+    /// four profiles, also where `now` holds the same. `now` is what the mouse
+    /// has saved: it does not report a change that was sent and not saved, so
+    /// the only way to undo one is to send the setting again.
+    ///
+    /// The profile in use comes last. If the mouse should apply a setting at
+    /// once whatever profile it names, the right one still wins.
+    pub fn restore_frames(&self, now: Option<&Backup>) -> Result<Vec<Frame>, BackupError> {
+        self.frames(now, true)
+    }
+
+    fn frames(&self, now: Option<&Backup>, resend: bool) -> Result<Vec<Frame>, BackupError> {
         let mut frames = Vec::new();
-        for (slot, wanted) in self.settings()? {
+        let mut profiles = self.settings()?;
+        profiles.sort_by_key(|&(slot, _)| slot == self.active);
+        for (slot, wanted) in profiles {
             let i = usize::from(slot.get() - 1);
             let encode = |source| BackupError::Encode {
                 profile: slot.get(),
                 source,
             };
             let held = now.map(|now| &now.profiles[i]);
-            let settings = match held.and_then(|p| p.settings().ok()) {
+            let changed = match held.and_then(|p| p.settings().ok()) {
                 Some(held) => held.frames_to(&wanted, slot),
                 None => wanted.all_frames(slot),
             }
             .map_err(encode)?;
-            if !settings.is_empty() {
-                frames.extend(settings);
+            let save = !changed.is_empty();
+            frames.extend(if resend {
+                wanted.all_frames(slot).map_err(encode)?
+            } else {
+                changed
+            });
+            if save {
                 frames.extend(
                     write::save_profile(slot, &wanted.function, &wanted.modes, &wanted.targets)
                         .map_err(encode)?,
@@ -331,6 +353,27 @@ mod tests {
         assert_eq!(indices(&frames), [dpi, save, save, save, name, name]);
         assert!(frames[..4].iter().all(|f| f.packet.profile() == 2));
         assert!(frames[4..].iter().all(|f| f.packet.profile() == 3));
+    }
+
+    #[test]
+    fn a_restore_sends_every_setting_and_the_profile_in_use_last() {
+        // Six settings and five buttons a profile. Nothing differs, so nothing
+        // is saved.
+        let frames = backup().restore_frames(Some(&backup())).unwrap();
+        assert_eq!(frames.len(), 4 * 11);
+        assert!(frames.iter().all(Frame::is_single_setting));
+        let order: Vec<_> = frames.iter().map(|f| f.packet.profile()).collect();
+        let expected = [[2; 11], [3; 11], [4; 11], [1; 11]].concat();
+        assert_eq!(order, expected);
+
+        // Only the profile that differs is saved, after its settings.
+        let mut now = backup();
+        now.profiles[1].function[3] = 31;
+        let frames = backup().restore_frames(Some(&now)).unwrap();
+        assert_eq!(frames.len(), 4 * 11 + 3);
+        let save = SetIndex::SaveProfile as u8;
+        assert_eq!(indices(&frames[11..14]), [save; 3]);
+        assert!(frames[11..14].iter().all(|f| f.packet.profile() == 2));
     }
 
     #[test]

@@ -251,6 +251,17 @@ pub fn read_snapshot(device: &AnyMouse, slot: Option<ProfileSlot>) -> Result<Sna
     Ok(snapshot)
 }
 
+/// What of a write is in onboard memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stored {
+    /// The profile was saved.
+    Saved,
+    /// Settings were sent and not saved. The mouse does not report them.
+    LiveOnly,
+    /// Only a name or a switch was sent, which are not part of a save.
+    NotPartOfIt,
+}
+
 /// What Apply did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -260,7 +271,7 @@ pub enum Outcome {
         then_save: bool,
     },
     /// Sent and acknowledged.
-    Sent { frames: usize, saved: bool },
+    Sent { frames: usize, stored: Stored },
     /// A backup was sent and acknowledged. `left` is how many frames it would
     /// still take, going by what the mouse reports now.
     Restored { left: usize },
@@ -286,8 +297,8 @@ pub fn backed_up(
     )
 }
 
-/// Puts all four profiles back to how `backup` has them, sending only what
-/// differs, or describes the frames when writes are locked.
+/// Puts all four profiles back to how `backup` has them, or describes the
+/// frames when writes are locked.
 pub fn restore(device: &AnyMouse, writes_allowed: bool, backup: &Backup) -> Result<Outcome> {
     let plan = transaction::plan_restore(device, backup, true)?;
     match transaction::restore(device, writes_allowed, backup, &plan)? {
@@ -315,6 +326,11 @@ pub fn apply(
     if let Some(on) = enable {
         frames.push(device.profile_enable_frame(slot, on)?);
     }
+    let stored = match save {
+        true => Stored::Saved,
+        false if frames.iter().any(Frame::is_single_setting) => Stored::LiveOnly,
+        false => Stored::NotPartOfIt,
+    };
     match transaction::apply(device, writes_allowed, &frames, save.then_some(slot))? {
         Applied::Preview { frames, then_save } => Ok(Outcome::Preview { frames, then_save }),
         Applied::Sent {
@@ -322,7 +338,7 @@ pub fn apply(
             save_frames,
         } => Ok(Outcome::Sent {
             frames: frames + save_frames,
-            saved: save,
+            stored,
         }),
     }
 }
@@ -423,7 +439,7 @@ mod tests {
             outcome,
             Outcome::Sent {
                 frames: 4,
-                saved: true
+                stored: Stored::Saved
             }
         );
         let snap = device.read(move |d| read_snapshot(d, Some(slot))).unwrap();
@@ -431,27 +447,18 @@ mod tests {
     }
 
     #[test]
-    fn unlocked_apply_saves_when_single_sets_do_not_update_readback() {
-        let mut state = FakeState::new(Link::Wired);
-        state.single_sets_update_readback = false;
-        let device = DeviceHandle::spawn_with(
-            Box::new(move || Ok(FakeMouse::mouse_with(state.clone()).boxed())),
-            true,
-        );
+    fn apply_tells_what_the_mouse_keeps() {
+        let device = fake(true);
         let slot = ProfileSlot::new(2).unwrap();
-        let frame = write::dpi(slot, Dpi::new(2400).unwrap());
-        let outcome = device
-            .write(move |d| apply(d, true, slot, &[frame], None, true))
-            .unwrap();
-        assert_eq!(
-            outcome,
-            Outcome::Sent {
-                frames: 4,
-                saved: true
-            }
-        );
+        let dpi = write::dpi(slot, Dpi::new(2400).unwrap());
+        let sent = device.write(move |d| apply(d, true, slot, &[dpi], None, false));
+        let stored = |stored| Outcome::Sent { frames: 1, stored };
+        assert_eq!(sent.unwrap(), stored(Stored::LiveOnly));
         let snap = device.read(move |d| read_snapshot(d, Some(slot))).unwrap();
-        assert_eq!(snap.settings.unwrap().function.dpi.get(), 2400);
+        assert_eq!(snap.settings.unwrap().function.dpi.get(), 1600);
+
+        let sent = device.write(move |d| apply(d, true, slot, &[], Some(false), false));
+        assert_eq!(sent.unwrap(), stored(Stored::NotPartOfIt));
     }
 
     #[test]

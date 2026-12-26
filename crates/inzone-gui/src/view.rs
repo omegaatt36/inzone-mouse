@@ -45,7 +45,7 @@ use inzone_transaction::Keep;
 use inzone_transport::AnyMouse;
 
 use crate::backups::{BackupsEvent, BackupsPage};
-use crate::device::{self, DeviceEvent, DeviceHandle, Outcome};
+use crate::device::{self, DeviceEvent, DeviceHandle, Outcome, Stored};
 use crate::draft::{Control, ProfileDraft, ProfileMeta};
 use crate::keys;
 use crate::model::{self, ActionKind, Snapshot, BUTTON_LABELS};
@@ -1004,7 +1004,9 @@ impl SettingsView {
         };
         let save = self.save_after_apply && has_settings;
         let applied = Applied {
-            settings: has_settings.then(|| self.draft()).flatten(),
+            // The mouse goes on reporting what is saved, so a change that is
+            // not saved stays one, and a later save takes it along.
+            settings: save.then(|| self.draft()).flatten(),
             meta: self.draft_meta(),
         };
         self.run_write(
@@ -1696,7 +1698,7 @@ mod tests {
                 v.last_outcome,
                 Some(Outcome::Sent {
                     frames: 5,
-                    saved: true
+                    stored: Stored::Saved
                 })
             );
             let read_back = v.snapshot.as_ref().unwrap().settings.unwrap();
@@ -1711,6 +1713,42 @@ mod tests {
             let (page, _) = v.backups.as_ref().expect("the page is open");
             page.read(cx).changes_per_row()
         })
+    }
+
+    #[gpui_kit::test]
+    fn a_change_sent_without_saving_stays_until_it_is_saved(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, true);
+        click(cx, window, "save-after");
+        click(cx, window, "increment");
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            assert_eq!(
+                v.last_outcome,
+                Some(Outcome::Sent {
+                    frames: 1,
+                    stored: Stored::LiveOnly
+                })
+            );
+            assert_eq!(v.settings().unwrap().function.dpi.get(), 800);
+            assert_eq!(v.draft().unwrap().function.dpi.get(), 850);
+            assert!(v.dirty());
+        });
+
+        // Saved along with another change.
+        click(cx, window, "save-after");
+        cx.update_window(window.into(), |_, _, cx| {
+            view.update(cx, |v, cx| {
+                v.edit(cx, |d| d.set_button(4, ButtonChoice::Off))
+            })
+        })
+        .unwrap();
+        click(cx, window, "apply");
+        read(cx, &view, |v| {
+            let saved = v.settings().unwrap();
+            assert_eq!(saved.function.dpi.get(), 850);
+            assert_eq!(saved.button(4), ButtonChoice::Off);
+            assert!(!v.dirty());
+        });
     }
 
     #[gpui_kit::test]
@@ -1813,8 +1851,9 @@ mod tests {
             let Some(Outcome::Preview { frames, .. }) = &v.last_outcome else {
                 panic!("{:?}", v.last_outcome);
             };
-            assert_eq!(frames[0], "20 07 10 02 1f 00");
-            assert_eq!(frames.len(), 4);
+            // Every setting, and a save of the one profile that differs.
+            assert_eq!(frames.len(), 47);
+            assert_eq!(frames[33], "20 07 10 02 1f 00");
         });
         assert_eq!(row_changes(cx, &view), [Some(1)]);
     }

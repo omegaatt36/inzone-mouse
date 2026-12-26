@@ -269,6 +269,22 @@ impl Frame {
         self.command == Command::Set as u8 && SetIndex::ALL.iter().any(|&i| i as u8 == self.index)
     }
 
+    /// Whether this sets one setting of a profile. The mouse forgets such a
+    /// change when it is switched off, unless the profile is saved too, and
+    /// `get` does not show it until then.
+    pub fn is_single_setting(&self) -> bool {
+        const SINGLE: [SetIndex; 7] = [
+            SetIndex::LiftOff,
+            SetIndex::Led,
+            SetIndex::AngleSnap,
+            SetIndex::Dpi,
+            SetIndex::MotionSync,
+            SetIndex::Button,
+            SetIndex::PollingRate,
+        ];
+        self.command == Command::Set as u8 && SINGLE.iter().any(|&i| i as u8 == self.index)
+    }
+
     pub fn is_notification(&self) -> bool {
         self.command == Command::Notification as u8
     }

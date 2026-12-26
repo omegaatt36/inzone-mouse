@@ -15,6 +15,7 @@ pub mod recording;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
+use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -126,6 +127,16 @@ pub trait Port {
 }
 
 impl<P: Port + ?Sized> Port for Box<P> {
+    fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError> {
+        (**self).write(frame)
+    }
+
+    fn read(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PortError> {
+        (**self).read(timeout)
+    }
+}
+
+impl<P: Port + ?Sized> Port for Rc<P> {
     fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError> {
         (**self).write(frame)
     }
@@ -468,8 +479,8 @@ impl<P: Port> Mouse<P> {
         Ok(write::profile_enable(enabled))
     }
 
-    /// The requests that store a profile in onboard memory, built from what
-    /// the mouse reports now. Send them after the changes they should store.
+    /// The requests that store a profile in onboard memory the way the mouse
+    /// reports it now, which is without changes that were sent and not saved.
     pub fn save_frames(&self, slot: ProfileSlot) -> Result<Vec<Frame>, TransportError> {
         self.save_frames_with(slot, &[])
     }
@@ -610,6 +621,7 @@ mod tests {
     fn a_restore_undoes_every_kind_of_write() {
         let mouse = FakeMouse::mouse(Link::Wired).allow_writes();
         let before = mouse.back_up().unwrap();
+        let live = mouse.port().live();
 
         let slot = ProfileSlot::new(3).unwrap();
         let mut settings = mouse.settings(slot).unwrap();
@@ -617,7 +629,11 @@ mod tests {
         settings.function.motion_sync = false;
         settings.set_button(0, ButtonChoice::Off);
         settings.set_button(4, ButtonChoice::Remap(KeyAction::Media(0xcd)));
-        mouse.set(&settings.all_frames(slot).unwrap()).unwrap();
+        let changes = settings.all_frames(slot).unwrap();
+        mouse.set(&changes).unwrap();
+        mouse
+            .set(&mouse.save_frames_with(slot, &changes).unwrap())
+            .unwrap();
         mouse
             .set(&write::profile_name(slot, "changed").unwrap())
             .unwrap();
@@ -629,10 +645,11 @@ mod tests {
         let changed = mouse.back_up().unwrap();
         assert_ne!(changed, before);
         mouse
-            .set(&before.frames_from(Some(&changed)).unwrap())
+            .set(&before.restore_frames(Some(&changed)).unwrap())
             .unwrap();
         assert_eq!(mouse.back_up().unwrap(), before);
-        assert_eq!(mouse.port().state().saved, [3]);
+        assert_eq!(mouse.port().live(), live);
+        assert_eq!(mouse.port().state().saved, [3, 3]);
     }
 
     #[test]
@@ -742,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn set_then_get_reads_back() {
+    fn a_single_set_is_live_but_get_shows_what_is_saved() {
         use inzone_core::settings::{Dpi, ProfileSlot};
         use inzone_core::write;
         let mouse = FakeMouse::mouse(Link::Wired).allow_writes();
@@ -751,7 +768,9 @@ mod tests {
             .set(&[write::dpi(slot, Dpi::new(1200).unwrap())])
             .unwrap();
         let pf = read::profile_function(&mouse.get(GetIndex::ProfileFunction, 2).unwrap()).unwrap();
-        assert_eq!(pf.dpi.get(), 1200);
+        assert_eq!(pf.dpi.get(), 1600);
+        // 1200 DPI is 23.
+        assert_eq!(mouse.port().live()[1].function[3..5], [23, 0]);
     }
 
     #[test]

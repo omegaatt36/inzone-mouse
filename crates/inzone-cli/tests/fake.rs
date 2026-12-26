@@ -334,7 +334,11 @@ fn a_backup_is_listed_and_restored() {
     let (ok, out) = inzone_in(dir.path(), &["--fake", "wired", "backups"]);
     assert!(ok && out.contains("active 1  Fake 800, Fake 1600"), "{out}");
     let (ok, out) = inzone_in(dir.path(), &["--fake", "wired", "restore"]);
-    assert!(ok && out.contains("holds this already"), "{out}");
+    assert!(ok && out.contains("has this saved already"), "{out}");
+    let write = ["--fake", "wired", "restore", "--allow-write"];
+    let (ok, out) = inzone_in(dir.path(), &write);
+    // Six settings and five buttons in each of four profiles, and no save.
+    assert!(ok && out.contains("sent 44 frame(s)"), "{out}");
 
     // Every run gets a new fake mouse, so change the file instead: 800 DPI
     // in profile 1 becomes 1600.
@@ -345,6 +349,30 @@ fn a_backup_is_listed_and_restored() {
     assert!(out.contains("20 07 10 02 1f 00"), "{out}");
     let write = ["--fake", "wired", "restore", &file, "--allow-write"];
     let (ok, out) = inzone_in(dir.path(), &write);
-    assert!(ok && out.contains("sent 4 frame(s)"), "{out}");
+    assert!(ok && out.contains("sent 47 frame(s)"), "{out}");
     assert!(out.contains("checked"), "{out}");
+}
+
+#[test]
+fn a_change_that_is_not_saved_says_so() {
+    let run = |line: &str| {
+        let (ok, out) = inzone(&line.split(' ').collect::<Vec<_>>());
+        assert!(ok, "{out}");
+        out
+    };
+    let base = "--fake wired set --allow-write";
+    let out = run(&format!("{base} dpi 1600"));
+    assert!(out.contains("not saved: `inzone get` still shows"), "{out}");
+    let out = run(&format!("{base} led 00ff00"));
+    assert!(out.contains("LED only changes with --save"), "{out}");
+    // These are saved, or not part of a save.
+    for done in [
+        "--save dpi 1600",
+        "active-profile 2",
+        "--profile 2 profile-name A",
+        "--profile 2 profile-enable off",
+    ] {
+        let out = run(&format!("{base} {done}"));
+        assert!(!out.contains("not saved"), "{out}");
+    }
 }
