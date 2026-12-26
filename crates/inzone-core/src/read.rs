@@ -25,7 +25,7 @@ pub enum DecodeError {
     Utf8,
 }
 
-fn expect_len(what: &'static str, data: &[u8], want: usize) -> Result<(), DecodeError> {
+pub(crate) fn expect_len(what: &'static str, data: &[u8], want: usize) -> Result<(), DecodeError> {
     if data.len() == want {
         Ok(())
     } else {
@@ -195,7 +195,7 @@ pub struct ProfileFunction {
     pub led: Led,
 }
 
-fn flag(what: &'static str, b: u8) -> Result<bool, DecodeError> {
+pub(crate) fn flag(what: &'static str, b: u8) -> Result<bool, DecodeError> {
     match b {
         0 => Ok(false),
         1 => Ok(true),
@@ -238,22 +238,24 @@ pub enum ButtonMode {
     Remapped,
 }
 
+pub(crate) fn button_mode(b: u8) -> Result<ButtonMode, DecodeError> {
+    match b {
+        0xff => Ok(ButtonMode::Default),
+        0x00 => Ok(ButtonMode::Off),
+        0x40 => Ok(ButtonMode::Remapped),
+        value => Err(DecodeError::Value {
+            what: "button type",
+            value,
+        }),
+    }
+}
+
 /// Decodes `get buttonsTypeInfo` (index 7), one mode per button.
 pub fn button_modes(data: &[u8]) -> Result<[ButtonMode; 5], DecodeError> {
     expect_len("button types", data, 5)?;
     let mut out = [ButtonMode::Default; 5];
     for (slot, &b) in out.iter_mut().zip(data) {
-        *slot = match b {
-            0xff => ButtonMode::Default,
-            0x00 => ButtonMode::Off,
-            0x40 => ButtonMode::Remapped,
-            value => {
-                return Err(DecodeError::Value {
-                    what: "button type",
-                    value,
-                })
-            }
-        };
+        *slot = button_mode(b)?;
     }
     Ok(out)
 }
@@ -274,27 +276,29 @@ pub enum KeyAction {
     Media(u16),
 }
 
+pub(crate) fn key_action(chunk: [u8; 3]) -> Result<KeyAction, DecodeError> {
+    match chunk[0] {
+        0xff => Ok(KeyAction::None),
+        0x00 => Ok(KeyAction::Mouse(chunk[1])),
+        0x01 => Ok(KeyAction::Keyboard {
+            modifiers: chunk[1],
+            usage: chunk[2],
+        }),
+        0x02 => Ok(KeyAction::Media(u16::from_le_bytes([chunk[1], chunk[2]]))),
+        value => Err(DecodeError::Value {
+            what: "key action type",
+            value,
+        }),
+    }
+}
+
 /// Decodes `get buttonsRedefinedKeyInfo` (index 6) and `get
 /// buttonsDefaultInfo` (index 8): three bytes per button.
 pub fn key_actions(data: &[u8]) -> Result<[KeyAction; 5], DecodeError> {
     expect_len("key actions", data, 15)?;
     let mut out = [KeyAction::None; 5];
     for (slot, chunk) in out.iter_mut().zip(data.as_chunks::<3>().0) {
-        *slot = match chunk[0] {
-            0xff => KeyAction::None,
-            0x00 => KeyAction::Mouse(chunk[1]),
-            0x01 => KeyAction::Keyboard {
-                modifiers: chunk[1],
-                usage: chunk[2],
-            },
-            0x02 => KeyAction::Media(u16::from_le_bytes([chunk[1], chunk[2]])),
-            value => {
-                return Err(DecodeError::Value {
-                    what: "key action type",
-                    value,
-                })
-            }
-        };
+        *slot = key_action(*chunk)?;
     }
     Ok(out)
 }

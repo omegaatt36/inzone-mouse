@@ -67,6 +67,9 @@ pub struct FakeState {
     pub queued_notifications: VecDeque<Frame>,
     /// Profiles that got the last part of a save, in order.
     pub saved: Vec<u8>,
+    /// Whether single-setting writes immediately change what `get` returns.
+    /// Defaults to `true`; set to `false` to match real Mouse-A readback.
+    pub single_sets_update_readback: bool,
     /// Multi-part profile name write currently in progress: (profile, expected chars, buffer).
     pending_name: Option<(u8, u8, String)>,
     /// What happens to the next requests, one entry each; `None` lets one
@@ -107,6 +110,7 @@ impl FakeState {
             noisy: false,
             queued_notifications: VecDeque::new(),
             saved: Vec::new(),
+            single_sets_update_readback: true,
             pending_name: None,
             faults: VecDeque::new(),
         }
@@ -318,42 +322,57 @@ impl FakeMouse {
             }
             return ACK.to_vec();
         }
+        let update_readback = state.single_sets_update_readback;
         let p = &mut state.profiles[usize::from(profile - 1)];
         let ok = match (request.index, d) {
             (0x03, [v]) if *v <= 2 => {
-                p.function[2] = *v;
+                if update_readback {
+                    p.function[2] = *v;
+                }
                 true
             }
             (0x05, [b, r, g, bl]) if *b <= 100 => {
-                p.function[6..10].copy_from_slice(&[*b, *r, *g, *bl]);
+                if update_readback {
+                    p.function[6..10].copy_from_slice(&[*b, *r, *g, *bl]);
+                }
                 true
             }
             (0x06, [v]) if *v <= 1 => {
-                p.function[1] = *v;
+                if update_readback {
+                    p.function[1] = *v;
+                }
                 true
             }
             (0x07, [lo, hi]) => {
                 if valid_dpi(*lo, *hi) {
-                    p.function[3..5].copy_from_slice(&[*lo, *hi]);
+                    if update_readback {
+                        p.function[3..5].copy_from_slice(&[*lo, *hi]);
+                    }
                     true
                 } else {
                     false
                 }
             }
             (0x08, [v]) if *v <= 1 => {
-                p.function[5] = *v;
+                if update_readback {
+                    p.function[5] = *v;
+                }
                 true
             }
             (0x10, [v]) if *v <= 4 => {
-                p.function[0] = *v;
+                if update_readback {
+                    p.function[0] = *v;
+                }
                 true
             }
             (0x09, [b, mode, 0, 0, target @ ..])
                 if (1..=5).contains(b) && valid_mode(*mode) && valid_target(target) =>
             {
-                let i = usize::from(b - 1);
-                p.button_modes[i] = *mode;
-                p.remap[i * 3..i * 3 + 3].copy_from_slice(target);
+                if update_readback {
+                    let i = usize::from(b - 1);
+                    p.button_modes[i] = *mode;
+                    p.remap[i * 3..i * 3 + 3].copy_from_slice(target);
+                }
                 true
             }
             (0x50, _) => match (request.packet.part(), d.len()) {

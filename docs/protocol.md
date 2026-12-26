@@ -10,7 +10,10 @@ Every statement below is one of:
 - **Inferred**: a reading of the code or the UI that has not been checked on a device.
 - **Unknown**: not covered by the web app.
 
-Nothing here has been checked against a real mouse yet.
+Basic reads (`get` 0, 1, 2, 4, 5, 6, 7, 9) and writes (`set` 2 profile name,
+`set` 7 DPI, `set` 80 save profile) have been checked on a real wired Mouse-A
+(firmware `1.1.1.0` on Linux). The dongle, notifications, remapped buttons,
+and the remaining set commands have not been checked yet.
 
 ## Devices
 
@@ -188,6 +191,15 @@ control, and sends **save profile** when the user presses Save (Seen). So the
 single sets most likely change the live setting and save profile writes it to
 onboard memory (Inferred).
 
+On a real wired Mouse-A (firmware `1.1.1.0` on Linux), `set` 7 (DPI) was
+acknowledged (`EC AC`), but a following `get` 5 (`profile function`) still
+returned the previous saved DPI until `save profile` (`0x50`) was sent with the
+updated profile function block (each of the three `0x50` parts was acknowledged
+in about 21 ms, after which `get` 5 returned the new DPI). Callers must
+therefore fold pending single-setting changes into the profile bytes before
+sending `save profile`, rather than relying on readback alone. Other
+single-value sets have not been checked yet.
+
 Save profile is three packets with part numbers 0, 1, 2 (Seen):
 
 - part 0: the 10-byte profile function block
@@ -207,11 +219,20 @@ Save profile is three packets with part numbers 0, 1, 2 (Seen):
    and Windows: `inzone list` and `inzone descriptor <path>`. On macOS it also
    decides whether Input Monitoring is needed, see [macos.md](macos.md).
 2. That get answers really look as described: `inzone info`, `inzone get`.
+   On wired Mouse-A firmware `1.1.1.0`, `get` 0, 1, 2, 4, 5, 6, 7 and 9 matched
+   the layouts above; dongle (`get` 3), factory defaults (`get` 8), remapped
+   button targets, and notifications (`0x99`) remain unchecked.
 3. Whether single sets persist across a power cycle without save profile.
+   On wired Mouse-A firmware `1.1.1.0`, `set` 7 (DPI) did not update `get` 5
+   readback without `save profile` (`0x50`); power-cycle persistence and other
+   single-value sets remain unchecked.
 4. Whether the cable really caps the polling rate at 1000 Hz.
 5. Whether an answer repeats the packet byte of its request. If it does,
    comparing it would tell a late answer to an earlier request apart from the
-   one being waited for, and the wait after a resend could go.
+   one being waited for, and the wait after a resend could go. On wired Mouse-A
+   firmware `1.1.1.0`, every observed `get` and `set` response echoed the
+   request's `packet` byte (`0x00`, `0x10`..`0x40`, `0x11`, `0x12`); dongle and
+   NAK responses remain unchecked.
 
 For 3 to 5, capture the web app with `tools/webhid-logger.js` while changing
 one control at a time, then compare with `inzone capture <file> --diff`.
