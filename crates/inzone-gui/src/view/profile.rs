@@ -37,13 +37,17 @@ impl SettingsView {
                 i.usb_dongle_firmware, i.rf_dongle_firmware
             )
         });
-        let facts = [
-            Some(format!("{} over {link}", self.source_label)),
+        let summary = [Some(format!("{} over {link}", self.source_label)), power];
+        let details = [
             (!snap.path.is_empty() && snap.path != "fake").then(|| snap.path.clone()),
             info.map(|i| format!("firmware {}", i.firmware)),
             dongle_fw,
-            power,
         ];
+        let line = |facts: &[Option<String>]| {
+            let facts: Vec<_> = facts.iter().flatten().map(String::as_str).collect();
+            facts.join(" · ")
+        };
+        let details = line(&details);
         let fnatic = snap.model() == Model::Fnatic;
         let about = div()
             .min_w_0()
@@ -62,6 +66,9 @@ impl SettingsView {
                     .items_center()
                     .gap_2()
                     .child(heading("header-title", 1, "INZONE Mouse-A"))
+                    .when(!details.is_empty(), |d| {
+                        d.child(info_tip("tip-device", details))
+                    })
                     .when(fnatic, |d| {
                         d.child(
                             Tag::custom(c.pending_fill, c.pending_text, c.pending)
@@ -70,13 +77,10 @@ impl SettingsView {
                     }),
             )
             .child(
-                hint(
-                    facts.into_iter().flatten().collect::<Vec<_>>().join(" · "),
-                    &c,
-                )
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis(),
+                hint(line(&summary), &c)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis(),
             );
         let choice = theme::current_choice(cx);
         let theme_icon = match choice {
