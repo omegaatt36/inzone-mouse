@@ -234,7 +234,7 @@ impl SettingsView {
             .as_ref()
             .filter(|_| self.confirm == Some(Risky::Restore))
             .and_then(|kept| kept.backup.without_left_click());
-        let slot = restoring.unwrap_or(self.snapshot.as_ref()?.slot);
+        let slot = restoring.or(self.snapshot.as_ref()?.slot)?;
         if self.confirm.is_none() && self.draft()?.has_left_click() {
             return None;
         }

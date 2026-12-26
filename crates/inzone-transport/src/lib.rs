@@ -91,6 +91,10 @@ pub enum TransportError {
     Read(#[source] PortError),
     #[error("no answer after {ATTEMPTS} attempts{0}")]
     Timeout(Ignored),
+    #[error(
+        "the dongle cannot see the mouse; it is switched off, out of range or on its USB cable"
+    )]
+    MouseNotSeen,
     #[error("mouse refused the request ({0:?} field)")]
     Rejected(RejectedField),
     #[error("encode request: {0}")]
@@ -215,7 +219,28 @@ impl<P: Port> Mouse<P> {
     /// Sends one get request and returns its single answer's data.
     pub fn get(&self, index: GetIndex, profile: u8) -> Result<Vec<u8>, TransportError> {
         let mut frames = self.get_until(index, profile, |got| !got.is_empty())?;
-        Ok(frames.remove(0).data)
+        let data = frames.remove(0).data;
+        // Every answer the mouse gives has data. One without comes from the
+        // dongle, which has no mouse to ask.
+        if data.is_empty() && self.link == Some(Link::Dongle) {
+            return Err(TransportError::MouseNotSeen);
+        }
+        Ok(data)
+    }
+
+    /// Fails if this is a dongle that says it has no mouse. On the cable the
+    /// mouse is there, so nothing is asked.
+    ///
+    /// Only device information has been seen answered in that state, so ask
+    /// this before anything else. Any other trouble is left for the next
+    /// request to run into.
+    pub fn check_seen(&self) -> Result<(), TransportError> {
+        if self.link == Some(Link::Dongle) {
+            if let Err(TransportError::MouseNotSeen) = self.get(GetIndex::DeviceInformation, 0) {
+                return Err(TransportError::MouseNotSeen);
+            }
+        }
+        Ok(())
     }
 
     /// Sends one get request and collects answers until `done` says the set is
@@ -532,6 +557,53 @@ mod tests {
         assert_eq!(info.pid, inzone_core::ids::PID_DONGLE);
         assert_eq!(info.firmware.to_string(), "1.2.3.4");
         assert_eq!(info.model, Model::Standard);
+    }
+
+    /// The answer a real dongle gave with the mouse switched off (firmware
+    /// 1.1.1.0): no data by its length byte, although some bytes follow.
+    #[test]
+    fn a_dongle_without_its_mouse_is_told_apart() {
+        struct NoMouse(RefCell<Option<Vec<u8>>>);
+        impl Port for NoMouse {
+            fn write(&self, frame: &[u8; FRAME_LEN]) -> Result<(), PortError> {
+                assert_eq!(frame[..4], [0xa0, 0, 0, 0]);
+                let mut answer = vec![
+                    0xa0, 0x00, 0x00, 0x00, 0xaf, 0x0f, 0x4c, 0x05, 0, 0, 0, 0, 0x00, 0x01, 0x01,
+                    0x01, 0x00, 0x01, 0x01, 0x01,
+                ];
+                answer.resize(FRAME_LEN, 0);
+                self.0.replace(Some(answer));
+                Ok(())
+            }
+            fn read(&self, _: Duration) -> Result<Option<Vec<u8>>, PortError> {
+                Ok(self.0.take())
+            }
+        }
+        let on = |link| Mouse::new(NoMouse(RefCell::default()), "off", link);
+        let mouse = on(Some(Link::Dongle)).with_send_gap(Duration::ZERO);
+        assert!(matches!(
+            mouse.get(GetIndex::DeviceInformation, 0),
+            Err(TransportError::MouseNotSeen)
+        ));
+        assert!(matches!(
+            mouse.check_seen(),
+            Err(TransportError::MouseNotSeen)
+        ));
+        assert!(matches!(mouse.back_up(), Err(TransportError::MouseNotSeen)));
+    }
+
+    #[test]
+    fn the_check_for_the_mouse_lets_everything_else_through() {
+        let mouse = FakeMouse::mouse(Link::Dongle);
+        mouse.check_seen().unwrap();
+        // A refusal is no word about the mouse.
+        let mut state = FakeState::new(Link::Dongle);
+        state.faults = [Some(Fault::Refused(2))].into();
+        FakeMouse::mouse_with(state).check_seen().unwrap();
+        // The cable is not asked.
+        let mouse = FakeMouse::mouse(Link::Wired);
+        mouse.check_seen().unwrap();
+        assert!(mouse.port().sent().is_empty());
     }
 
     #[test]

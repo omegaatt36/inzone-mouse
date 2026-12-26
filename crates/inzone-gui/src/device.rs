@@ -20,7 +20,7 @@ use inzone_core::write;
 use inzone_hid::{Hid, OpenError};
 use inzone_transaction::{self as transaction, Applied, Keep, Restored};
 use inzone_transport::fake::FakeMouse;
-use inzone_transport::AnyMouse;
+use inzone_transport::{AnyMouse, TransportError};
 
 use crate::model::{Power, ProfileSummary, Snapshot};
 
@@ -100,7 +100,7 @@ impl DeviceHandle {
         Self::spawn_with(Box::new(move || source.open()), allow_writes)
     }
 
-    fn spawn_with(open: Opener, allow_writes: bool) -> Self {
+    pub(crate) fn spawn_with(open: Opener, allow_writes: bool) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (events_tx, events_rx) = mpsc::channel::<DeviceEvent>();
         thread::Builder::new()
@@ -200,31 +200,38 @@ impl Source {
 /// Reads everything the window shows. `slot` picks the profile whose
 /// settings are read; `None` means the active one.
 pub fn read_snapshot(device: &AnyMouse, slot: Option<ProfileSlot>) -> Result<Snapshot> {
-    let info = read::device_info(&device.get(GetIndex::DeviceInformation, 0)?)
-        .context("read device information")?;
-    let slot = match slot {
-        Some(slot) => slot,
-        None => ProfileSlot::new(u32::from(info.current_profile))?,
-    };
-
-    let wireless_connected = match device.link() {
-        Some(Link::Dongle) => Some(read::wireless_connected(
-            &device.get(GetIndex::WirelessStatus, 0)?,
-        )?),
-        _ => None,
-    };
     let mut snapshot = Snapshot {
         path: device.path().to_owned(),
         link: device.link(),
-        info,
-        wireless_connected,
+        info: None,
+        wireless_connected: None,
         power: None,
         profiles: Vec::new(),
         slot,
         settings: None,
     };
+    let info = match device.get(GetIndex::DeviceInformation, 0) {
+        Err(TransportError::MouseNotSeen) => {
+            snapshot.wireless_connected = Some(false);
+            return Ok(snapshot);
+        }
+        answer => read::device_info(&answer?).context("read device information")?,
+    };
+    let slot = match slot {
+        Some(slot) => slot,
+        None => ProfileSlot::new(u32::from(info.current_profile))?,
+    };
+    snapshot.info = Some(info);
+    snapshot.slot = Some(slot);
+
+    snapshot.wireless_connected = match device.link() {
+        Some(Link::Dongle) => Some(read::wireless_connected(
+            &device.get(GetIndex::WirelessStatus, 0)?,
+        )?),
+        _ => None,
+    };
     // Through the dongle, everything below has to reach the mouse itself.
-    if wireless_connected == Some(false) {
+    if snapshot.wireless_connected == Some(false) {
         return Ok(snapshot);
     }
 
@@ -350,11 +357,39 @@ mod tests {
     #[test]
     fn snapshot_reads_the_active_profile_from_the_fake() {
         let snap = fake(false).read(|d| read_snapshot(d, None)).unwrap();
-        assert_eq!(snap.slot.get(), 1);
+        assert_eq!(snap.slot.unwrap().get(), 1);
         assert_eq!(snap.wireless_connected, Some(true));
         assert_eq!(snap.profiles.len(), 4);
         assert_eq!(snap.profiles[0].name, "Fake 800");
         assert_eq!(snap.settings.unwrap().function.dpi.get(), 800);
+    }
+
+    #[test]
+    fn a_dongle_without_its_mouse_is_a_snapshot_without_settings() {
+        let mut state = FakeState::new(Link::Dongle);
+        state.wireless_connected = false;
+        let (device, _) = replugged(vec![Ok(state)], true);
+        let snap = device.read(|d| read_snapshot(d, None)).unwrap();
+        assert_eq!(snap.wireless_connected, Some(false));
+        assert!(snap.settings.is_none() && snap.slot.is_none());
+        // The profile that was asked for is still the one to show later.
+        let slot = ProfileSlot::new(3).ok();
+        let snap = device.read(move |d| read_snapshot(d, slot)).unwrap();
+        assert_eq!(snap.slot, slot);
+
+        // A write stops at the backup.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let err = device
+            .write(move |d| {
+                backed_up(d, true, &store, Keep::Restorable, |d, allowed| {
+                    activate(d, allowed, slot.unwrap())
+                })
+            })
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("nothing was sent"), "{err}");
+        assert!(err.contains("dongle cannot see the mouse"), "{err}");
     }
 
     #[test]
@@ -457,7 +492,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("nothing was sent"), "{err}");
         let snap = device.read(|d| read_snapshot(d, None)).unwrap();
-        assert_eq!(snap.slot.get(), 1);
+        assert_eq!(snap.slot.unwrap().get(), 1);
     }
 
     #[test]

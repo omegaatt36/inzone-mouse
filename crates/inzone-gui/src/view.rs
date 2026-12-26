@@ -450,7 +450,9 @@ impl SettingsView {
                 };
                 match notif {
                     Notification::ActiveProfile(slot) => {
-                        snap.info.current_profile = slot.get();
+                        if let Some(info) = snap.info.as_mut() {
+                            info.current_profile = slot.get();
+                        }
                     }
                     // On the cable the radio link does not matter.
                     Notification::WirelessConnected(_) if snap.link != Some(Link::Dongle) => {}
@@ -464,7 +466,7 @@ impl SettingsView {
                     Notification::WirelessConnected(true) => {
                         if snap.wireless_connected == Some(false) {
                             let slot = snap.slot;
-                            self.load(Some(slot), window, cx);
+                            self.load(slot, window, cx);
                         }
                     }
                     Notification::Charging(charging) => {
@@ -609,7 +611,7 @@ impl SettingsView {
         match event.keystroke.key.as_str() {
             "r" if !m.shift && !self.busy => {
                 cx.stop_propagation();
-                let slot = self.snapshot.as_ref().map(|s| s.slot);
+                let slot = self.snapshot.as_ref().and_then(|s| s.slot);
                 self.load(slot, window, cx);
             }
             "enter" if !m.shift && self.dirty() && !self.busy => {
@@ -656,7 +658,7 @@ impl SettingsView {
     }
 
     fn edit_index(&self) -> Option<usize> {
-        Some(usize::from(self.snapshot.as_ref()?.slot.get()) - 1)
+        Some(usize::from(self.snapshot.as_ref()?.slot?.get()) - 1)
     }
 
     /// Reads the mouse again. `slot` picks the profile to show; `None` shows
@@ -892,24 +894,21 @@ impl SettingsView {
 
     fn pending_all(&self) -> Result<Pending, String> {
         let snap = self.snapshot.as_ref().ok_or("nothing loaded")?;
-        let (Some(before), Some(after)) = (snap.settings, self.draft()) else {
+        let (Some(before), Some(after), Some(slot)) = (snap.settings, self.draft(), snap.slot)
+        else {
             return Err("nothing loaded".into());
         };
-        let mut frames = before
-            .frames_to(&after, snap.slot)
-            .map_err(|e| e.to_string())?;
+        let mut frames = before.frames_to(&after, slot).map_err(|e| e.to_string())?;
         let has_settings = !frames.is_empty();
         let mut enable = None;
         if let (Some(base), Some(draft)) = (self.base_meta(), self.draft_meta()) {
             if base.name != draft.name {
-                frames.extend(
-                    write::profile_name(snap.slot, &draft.name).map_err(|e| e.to_string())?,
-                );
+                frames.extend(write::profile_name(slot, &draft.name).map_err(|e| e.to_string())?);
             }
             enable = (base.enabled != draft.enabled).then_some(draft.enabled);
         }
         Ok(Pending {
-            slot: snap.slot,
+            slot,
             frames,
             enable,
             has_settings,
@@ -1054,7 +1053,7 @@ impl SettingsView {
 
     fn send_restore(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
         self.to_restore = None;
-        let Some(slot) = self.snapshot.as_ref().map(|s| s.slot) else {
+        let Some(slot) = self.snapshot.as_ref().and_then(|s| s.slot) else {
             return;
         };
         self.run_write(slot, None, Keep::AsIs, window, cx, move |d, allowed| {
@@ -1186,7 +1185,7 @@ impl Render for SettingsView {
                 let (title, detail) = if snap.wireless_connected == Some(false) {
                     (
                         "The dongle cannot see the mouse",
-                        "Turn the mouse on, then press Reload. Changes you have not applied are kept.",
+                        "To turn it on, hold the button under the mouse for about two seconds. On its USB cable, the mouse answers there and not through the dongle. Changes you have not applied are kept.",
                     )
                 } else {
                     (
@@ -1509,6 +1508,7 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{TestAppContext, WindowHandle};
     use inzone_core::ids::Link;
+    use inzone_transport::fake::{FakeMouse, FakeState, Fault};
 
     use super::*;
     use crate::device::Source;
@@ -1544,6 +1544,15 @@ mod tests {
     ) -> (WindowHandle<Root>, Entity<SettingsView>) {
         cx.update(gpui_kit::init);
         let device = DeviceHandle::spawn(Source::Fake(Link::Dongle), allow_writes);
+        open_with_device(cx, device, (width, height), store)
+    }
+
+    fn open_with_device(
+        cx: &mut TestAppContext,
+        device: DeviceHandle,
+        (width, height): (f32, f32),
+        store: Store,
+    ) -> (WindowHandle<Root>, Entity<SettingsView>) {
         let mut content = None;
         let window = cx.open_window(gpui_kit::size(px(width), px(height)), |window, cx| {
             theme::init(theme::Choice::System, window, cx);
@@ -1602,7 +1611,7 @@ mod tests {
         let (_, view) = open(cx, false);
         read(cx, &view, |v| {
             assert!(v.error.is_none(), "{:?}", v.error);
-            assert_eq!(v.snapshot.as_ref().expect("loaded").slot.get(), 1);
+            assert_eq!(v.snapshot.as_ref().expect("loaded").slot.unwrap().get(), 1);
             assert_eq!(v.draft().unwrap().function.dpi.get(), 800);
         });
     }
@@ -1745,7 +1754,7 @@ mod tests {
         click(cx, window, "backups-toggle");
         click(cx, window, ("profile", 0usize));
         read(cx, &view, |v| {
-            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 1);
+            assert_eq!(v.snapshot.as_ref().unwrap().active_profile(), Some(1));
             assert_eq!(v.settings().unwrap().function.dpi.get(), 800);
         });
     }
@@ -1821,7 +1830,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         read(cx, &view, |v| {
-            assert_eq!(v.snapshot.as_ref().unwrap().slot.get(), 3);
+            assert_eq!(v.snapshot.as_ref().unwrap().slot.unwrap().get(), 3);
             assert_eq!(v.draft().unwrap().function.dpi.get(), 3200);
         });
     }
@@ -2034,7 +2043,7 @@ mod tests {
         read(cx, &view_w, |v| assert_eq!(v.confirm, Some(Risky::Apply)));
         click(cx, window_w, ("profile", 1usize));
         read(cx, &view_w, |v| {
-            assert_eq!(v.snapshot.as_ref().unwrap().slot.get(), 1);
+            assert_eq!(v.snapshot.as_ref().unwrap().slot.unwrap().get(), 1);
             assert_eq!(v.confirm, Some(Risky::Apply));
         });
         drop(view);
@@ -2189,7 +2198,7 @@ mod tests {
                 let snap = v.snapshot.as_ref().unwrap();
                 assert_eq!(snap.power.unwrap().level, BatteryLevel::Low);
                 assert!(snap.power.unwrap().charging);
-                assert_eq!(snap.info.current_profile, 3);
+                assert_eq!(snap.active_profile(), Some(3));
                 assert_eq!(v.draft().unwrap().function.dpi.get(), 850);
                 assert!(v.dirty());
 
@@ -2199,6 +2208,44 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_mouse_that_is_off_at_the_start_shows_up_once_it_is_on(cx: &mut TestAppContext) {
+        let mut off = FakeState::new(Link::Dongle);
+        off.wireless_connected = false;
+        // Answers once, then makes way for the mouse that is on.
+        off.faults = [None, Some(Fault::Unplugged)].into();
+        let mut on = FakeState::new(Link::Dongle);
+        on.active_profile = 3;
+        let mut states = [off, on].into_iter();
+        let device = DeviceHandle::spawn_with(
+            Box::new(move || Ok(FakeMouse::mouse_with(states.next().unwrap()).boxed())),
+            false,
+        );
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let (window, view) = open_with_device(cx, device, (1200., 820.), store);
+        read(cx, &view, |v| {
+            assert_eq!(v.error, None);
+            assert_eq!(v.snapshot.as_ref().unwrap().wireless_connected, Some(false));
+        });
+        assert!(!shows(cx, window, "profile-enabled"));
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let event = DeviceEvent::Notification(Notification::WirelessConnected(true));
+                v.handle_event(event, window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(shows(cx, window, "profile-enabled"));
+        // The profile in use, not just the first.
+        read(cx, &view, |v| {
+            assert_eq!(v.snapshot.as_ref().unwrap().slot.unwrap().get(), 3);
+        });
     }
 
     #[gpui_kit::test]
@@ -2286,7 +2333,7 @@ mod tests {
         click(cx, window, "activate");
         read(cx, &view, |v| {
             assert!(v.error.is_none(), "{:?}", v.error);
-            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 2);
+            assert_eq!(v.snapshot.as_ref().unwrap().active_profile(), Some(2));
             assert_eq!(v.draft().unwrap().function.dpi.get(), 1650);
             assert!(v.dirty());
         });
@@ -2403,7 +2450,7 @@ mod tests {
         click(cx, window, "activate");
         read(cx, &view, |v| {
             assert_eq!(v.confirm, None);
-            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 2);
+            assert_eq!(v.snapshot.as_ref().unwrap().active_profile(), Some(2));
         });
         click(cx, window, "apply");
         click(cx, window, "confirm-send");
@@ -2417,11 +2464,11 @@ mod tests {
                 v.confirm,
                 Some(Risky::Activate(ProfileSlot::new(2).unwrap()))
             );
-            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 1);
+            assert_eq!(v.snapshot.as_ref().unwrap().active_profile(), Some(1));
         });
         click(cx, window, "confirm-send");
         read(cx, &view, |v| {
-            assert_eq!(v.snapshot.as_ref().unwrap().info.current_profile, 2)
+            assert_eq!(v.snapshot.as_ref().unwrap().active_profile(), Some(2))
         });
     }
 
@@ -2482,7 +2529,7 @@ mod tests {
         type_key(cx, window, "right");
         type_key(cx, window, "enter");
         read(cx, &view, |v| {
-            assert_eq!(v.snapshot.as_ref().unwrap().slot.get(), 2);
+            assert_eq!(v.snapshot.as_ref().unwrap().slot.unwrap().get(), 2);
         });
     }
 
@@ -2625,7 +2672,8 @@ mod tests {
         let (window, view) = open(cx, false);
         cx.update_window(window.into(), |_, _, cx| {
             view.update(cx, |v, cx| {
-                v.snapshot.as_mut().unwrap().info.model = Model::Fnatic;
+                let snap = v.snapshot.as_mut().unwrap();
+                snap.info.as_mut().unwrap().model = Model::Fnatic;
                 cx.notify();
             });
         })

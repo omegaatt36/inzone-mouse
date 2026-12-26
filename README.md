@@ -130,10 +130,15 @@ longer click its way back. The same goes for switching to such a profile. Add
 `--allow-no-left-click` if that is what you want. Without `--allow-write` you
 only get the warning.
 
+Through the dongle, a mouse that is switched off or on its cable cannot be
+reached: `info` says `mouse not seen`, and every other command stops before it
+sends anything. To switch the Mouse-A on or off, hold the button on its bottom
+for about two seconds while it is unplugged; a short press changes the profile.
+
 Add `--fake wired` or `--fake dongle` to `info` or `get` to run against a
-simulated mouse. It answers the way `docs/protocol.md` describes, so it shows
-the CLI works end to end without hardware, but not that the doc matches the
-real mouse.
+simulated mouse, or `--fake dongle-off` for a dongle whose mouse is off. It
+answers the way `docs/protocol.md` describes, so it shows the CLI works end to
+end without hardware, but not that the doc matches the real mouse.
 
 `capture` reads logs from `tools/webhid-logger.js`, a snippet to paste into the
 DevTools console of INZONE Hub for web that records every HID report. Add
@@ -171,13 +176,13 @@ and scrolls.
 
 Edits stay in the window until you press Apply and are marked in amber until
 then, with per-field revert buttons, an expandable change list, and per-profile
-Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`, or `Cmd+Z` / `Cmd+Shift+Z` on macOS).
-Each profile keeps its own unsaved changes, so you can look at another profile
-or press Reload (`Ctrl/Cmd+R`) without losing them. Live `0x99` notifications
-from the mouse (battery level, charging and active profile) update the window in
-place without discarding pending edits. When the dongle loses the mouse, the
-window says so, and reads the mouse again once it is back. Closing the window
-with unsaved changes asks for confirmation first.
+Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`, or `Cmd+Z` / `Cmd+Shift+Z` on macOS). Each
+profile keeps its own unsaved changes, so you can look at another profile or
+press Reload (`Ctrl/Cmd+R`) without losing them. Live `0x99` notifications from
+the mouse (battery level, charging and active profile) update the window in
+place without discarding pending edits. When the dongle cannot see the mouse,
+also at the start, the window says so, and reads the mouse again once it is
+back. Closing the window with unsaved changes asks for confirmation first.
 
 Before anything is sent, the window makes the same backup as the CLI. **Put
 back** beside the message about a write restores it in one click. **Backups**

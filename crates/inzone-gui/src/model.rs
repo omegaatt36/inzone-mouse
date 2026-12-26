@@ -4,7 +4,7 @@
 use inzone_core::backup::Backup;
 use inzone_core::ids::Link;
 use inzone_core::profile::{ButtonChoice, ProfileSettings};
-use inzone_core::read::{BatteryLevel, DeviceInfo, KeyAction, Led, BUTTONS};
+use inzone_core::read::{BatteryLevel, DeviceInfo, KeyAction, Led, Model, BUTTONS};
 use inzone_core::settings::{LiftOff, ProfileSlot};
 use inzone_core::write::MEDIA_USAGES;
 
@@ -15,21 +15,33 @@ use crate::keys;
 pub struct Snapshot {
     pub path: String,
     pub link: Option<Link>,
-    pub info: DeviceInfo,
+    /// Missing when the dongle had no mouse from the start.
+    pub info: Option<DeviceInfo>,
     /// Only asked over the dongle; `None` on the cable.
     pub wireless_connected: Option<bool>,
     /// Missing when the dongle cannot see the mouse.
     pub power: Option<Power>,
     pub profiles: Vec<ProfileSummary>,
     /// The profile whose settings were read, which is not always the active
-    /// one: the window can look at any of the four.
-    pub slot: ProfileSlot,
+    /// one: the window can look at any of the four. `None` is the active one
+    /// of a mouse that has not been seen yet.
+    pub slot: Option<ProfileSlot>,
     pub settings: Option<ProfileSettings>,
 }
 
 impl Snapshot {
+    pub fn active_profile(&self) -> Option<u8> {
+        self.info.as_ref().map(|info| info.current_profile)
+    }
+
+    pub fn model(&self) -> Model {
+        self.info
+            .as_ref()
+            .map_or(Model::Standard, |info| info.model)
+    }
+
     /// Forgets what only the mouse itself can tell, once the dongle has lost
-    /// it. What is left is what a read without the mouse would give.
+    /// it. The rest still holds once it is back.
     pub fn lose_mouse(&mut self) {
         self.wireless_connected = Some(false);
         self.power = None;

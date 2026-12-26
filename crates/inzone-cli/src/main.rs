@@ -15,9 +15,9 @@ use inzone_core::settings::{Dpi, LiftOff, PollingRate, ProfileSlot};
 use inzone_core::write;
 use inzone_hid::{DeviceInfo, Hid};
 use inzone_transaction::{self as transaction, Applied, Keep, Restored};
-use inzone_transport::fake::FakeMouse;
+use inzone_transport::fake::{FakeMouse, FakeState};
 use inzone_transport::recording::RecordingPort;
-use inzone_transport::AnyMouse;
+use inzone_transport::{AnyMouse, TransportError};
 
 /// Read and change the settings of a Sony INZONE Mouse-A without a browser.
 ///
@@ -55,14 +55,18 @@ struct Connection<'a> {
 enum FakeLink {
     Wired,
     Dongle,
+    /// The dongle, with the mouse switched off.
+    DongleOff,
 }
 
-impl From<FakeLink> for Link {
-    fn from(l: FakeLink) -> Self {
-        match l {
+impl FakeLink {
+    fn mouse(self) -> AnyMouse {
+        let mut state = FakeState::new(match self {
             FakeLink::Wired => Link::Wired,
-            FakeLink::Dongle => Link::Dongle,
-        }
+            FakeLink::Dongle | FakeLink::DongleOff => Link::Dongle,
+        });
+        state.wireless_connected = !matches!(self, FakeLink::DongleOff);
+        FakeMouse::mouse_with(state).boxed()
     }
 }
 
@@ -248,7 +252,7 @@ fn main() -> Result<()> {
         Command::Info { path } => info(&connection.open(path.as_deref(), false)?),
         Command::Get { profile, path } => {
             let requested = profile.map(ProfileSlot::new).transpose()?;
-            get(&connection.open(path.as_deref(), false)?, requested)
+            get(&connection.connect(path.as_deref(), false)?, requested)
         }
         Command::Set {
             profile,
@@ -265,7 +269,7 @@ fn main() -> Result<()> {
                 no_left_click: allow_no_left_click,
                 store: connection.store_for_write(allow_write && !no_backup)?,
             };
-            let mouse = connection.open(path.as_deref(), allow_write)?;
+            let mouse = connection.connect(path.as_deref(), allow_write)?;
             set(&mouse, requested, &what, save, &permit)
         }
         Command::Save {
@@ -281,7 +285,7 @@ fn main() -> Result<()> {
                 no_left_click: allow_no_left_click,
                 store: connection.store_for_write(allow_write && !no_backup)?,
             };
-            let mouse = connection.open(path.as_deref(), allow_write)?;
+            let mouse = connection.connect(path.as_deref(), allow_write)?;
             let slot = resolve_profile(&mouse, requested)?;
             let (modes, targets) = mouse.buttons(slot)?;
             check_left_click(slot, &modes, &targets, &permit)?;
@@ -291,7 +295,7 @@ fn main() -> Result<()> {
         }
         Command::Backup { path } => {
             let store = connection.store()?;
-            let mouse = connection.open(path.as_deref(), false)?;
+            let mouse = connection.connect(path.as_deref(), false)?;
             let kept = store.keep(&mouse.back_up()?)?;
             println!("{}", kept.path.display());
             if let Err(err) = kept.backup.check_restorable() {
@@ -316,7 +320,7 @@ fn main() -> Result<()> {
                 no_left_click: allow_no_left_click,
                 store: connection.store_for_write(allow_write && !no_backup)?,
             };
-            let mouse = connection.open(path.as_deref(), allow_write)?;
+            let mouse = connection.connect(path.as_deref(), allow_write)?;
             restore(&mouse, &kept, !no_backup, &permit)
         }
         Command::Capture { file, diff } => summarize_capture(&file, diff),
@@ -336,11 +340,19 @@ impl Connection<'_> {
         wanted.then(|| self.store()).transpose()
     }
 
+    /// Opens the mouse and stops here if the dongle says it has none, for
+    /// everything that needs the mouse itself.
+    fn connect(&self, path: Option<&str>, allow_write: bool) -> Result<AnyMouse> {
+        let mouse = self.open(path, allow_write)?;
+        mouse.check_seen()?;
+        Ok(mouse)
+    }
+
     /// Opens the fake when asked for, otherwise the real mouse, with writes
     /// locked unless `allow_write`.
     fn open(&self, path: Option<&str>, allow_write: bool) -> Result<AnyMouse> {
         let mut mouse = match self.fake {
-            Some(link) => FakeMouse::mouse(link.into()).boxed(),
+            Some(fake) => fake.mouse(),
             None => Hid::new()?.open_mouse(path)?.boxed(),
         };
         if allow_write {
@@ -666,7 +678,13 @@ fn descriptor(path: &str) -> Result<()> {
 fn info(mouse: &AnyMouse) -> Result<()> {
     println!("interface      {}", mouse.path());
 
-    let dev = read::device_info(&mouse.get(GetIndex::DeviceInformation, 0)?)?;
+    let dev = match mouse.get(GetIndex::DeviceInformation, 0) {
+        Err(TransportError::MouseNotSeen) => {
+            println!("wireless       mouse not seen");
+            return Ok(());
+        }
+        answer => read::device_info(&answer?)?,
+    };
     println!("model          {:?}", dev.model);
     println!("usb id         {:04x}:{:04x}", dev.vid, dev.pid);
     println!("firmware       {}", dev.firmware);
@@ -817,7 +835,6 @@ mod tests {
     use std::time::Duration;
 
     use inzone_core::frame::FRAME_LEN;
-    use inzone_transport::fake::FakeState;
     use inzone_transport::{Port, PortError};
 
     use super::*;
