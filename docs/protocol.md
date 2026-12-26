@@ -100,6 +100,12 @@ uses it when not on the cable).
 17     model: 0 standard, 1 Fnatic edition
 ```
 
+With the mouse switched off or on its cable, the dongle answers this request with
+`data_len` 0. The bytes after it still name the dongle: PID and VID, zeros for the
+mouse firmware, the two dongle firmwares, and 0 for the active profile. (Real
+dongle, firmware `1.1.1.0`.) What it answers to other requests in that state,
+`get` 3 included, has not been seen.
+
 Firmware versions print as the four bytes in reverse order, each in hex,
 joined by dots (Seen). The UI labels model 1 as the "FNATIC model" (Seen).
 

@@ -23,7 +23,7 @@ impl SettingsView {
             |this, i, window, cx| this.pick_kind(ActionKind::ALL[i], window, cx),
             cx,
         );
-        let fnatic = snap.info.model == Model::Fnatic;
+        let fnatic = snap.model() == Model::Fnatic;
         let options: AnyElement = match self.kind {
             ActionKind::Default => {
                 hint("Works the way the mouse came from the factory.", &c).into_any_element()

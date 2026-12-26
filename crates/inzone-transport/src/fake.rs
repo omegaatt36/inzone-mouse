@@ -198,6 +198,15 @@ impl FakeMouse {
             packet: request.packet,
             data,
         };
+        if state.link == Link::Dongle && !state.wireless_connected {
+            return match (request.command, request.index) {
+                (0xa0, 0) => vec![reply(Vec::new())],
+                (0xa0, 3) => vec![reply(vec![0xdd])],
+                // What a real dongle says to the rest is not known. Silence is
+                // the worst it can do, so nothing gets to rely on more.
+                _ => Vec::new(),
+            };
+        }
         if request.command == Command::Set as u8 {
             drop(state);
             return vec![reply(self.apply_set(request))];
@@ -222,11 +231,7 @@ impl FakeMouse {
                 vec![reply(d)]
             }
             (1, _) => vec![reply(vec![state.profile_enable])],
-            (3, _) => vec![reply(vec![if state.wireless_connected {
-                0xcc
-            } else {
-                0xdd
-            }])],
+            (3, _) => vec![reply(vec![0xcc])],
             (4, _) => vec![reply(vec![state.battery])],
             (9, _) => vec![reply(vec![u8::from(state.charging)])],
             (2, Some(p)) => name_frames(request, &p.name),

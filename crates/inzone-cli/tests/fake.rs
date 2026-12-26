@@ -32,6 +32,43 @@ fn info_through_the_dongle() {
 }
 
 #[test]
+fn info_says_when_the_dongle_has_no_mouse() {
+    let (ok, out) = inzone(&["--fake", "dongle-off", "info"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("wireless       mouse not seen"), "{out}");
+}
+
+#[test]
+fn nothing_else_is_tried_when_the_dongle_has_no_mouse() {
+    // A profile given by number would otherwise skip the first question.
+    for command in [
+        "get",
+        "get --profile 2",
+        "set --allow-write --no-backup --profile 2 dpi 1600",
+        "set --allow-write --no-backup active-profile 2",
+        "set --allow-write dpi 1600",
+        "save --allow-write --profile 2",
+        "backup",
+    ] {
+        let line = format!("--fake dongle-off {command}");
+        let (ok, out) = inzone(&line.split(' ').collect::<Vec<_>>());
+        assert!(!ok, "{command}: {out}");
+        assert_eq!(out.lines().count(), 1, "{command}: {out}");
+        assert!(out.contains("dongle cannot see the mouse"), "{out}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, out) = inzone_in(dir.path(), &["--fake", "wired", "backup"]);
+    assert!(ok, "{out}");
+    for flags in [&["--allow-write"][..], &["--allow-write", "--no-backup"]] {
+        let args = [&["--fake", "dongle-off", "restore"], flags].concat();
+        let (ok, out) = inzone_in(dir.path(), &args);
+        assert!(!ok && !out.contains("sent"), "{out}");
+        assert!(out.contains("dongle cannot see the mouse"), "{out}");
+    }
+}
+
+#[test]
 fn get_reads_the_active_profile_by_default() {
     let (ok, out) = inzone(&["--fake", "wired", "get"]);
     assert!(ok, "{out}");

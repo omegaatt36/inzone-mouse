@@ -30,20 +30,21 @@ impl SettingsView {
                 if p.charging { ", charging" } else { "" }
             )
         });
-        let dongle_fw = (snap.link == Some(Link::Dongle)).then(|| {
+        let info = snap.info.as_ref();
+        let dongle_fw = info.filter(|_| snap.link == Some(Link::Dongle)).map(|i| {
             format!(
                 "dongle fw {} / {}",
-                snap.info.usb_dongle_firmware, snap.info.rf_dongle_firmware
+                i.usb_dongle_firmware, i.rf_dongle_firmware
             )
         });
         let facts = [
             Some(format!("{} over {link}", self.source_label)),
             (!snap.path.is_empty() && snap.path != "fake").then(|| snap.path.clone()),
-            Some(format!("firmware {}", snap.info.firmware)),
+            info.map(|i| format!("firmware {}", i.firmware)),
             dongle_fw,
             power,
         ];
-        let fnatic = snap.info.model == Model::Fnatic;
+        let fnatic = snap.model() == Model::Fnatic;
         let about = div()
             .min_w_0()
             // On its own line in a narrow window, where the facts give way.
@@ -98,7 +99,7 @@ impl SettingsView {
             .label("Reload")
             .loading(self.busy)
             .on_click(cx.listener(|this, _, window, cx| {
-                let slot = this.snapshot.as_ref().map(|s| s.slot);
+                let slot = this.snapshot.as_ref().and_then(|s| s.slot);
                 this.load(slot, window, cx)
             }));
         let controls = div()
@@ -148,7 +149,7 @@ impl SettingsView {
 
     pub(super) fn render_profiles(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
         let c = *theme::roles(cx);
-        let active = snap.info.current_profile;
+        let active = snap.active_profile();
         let shown = snap.slot;
         let total = snap.profiles.len();
         let locked = self.busy || self.confirm.is_some();
@@ -167,10 +168,10 @@ impl SettingsView {
                 label.push_str(" (disabled)");
             }
             let long = label.chars().count() > 14;
-            let selected = slot == shown;
+            let selected = Some(slot) == shown;
             let unsaved = self.profile_dirty(i);
             let mut a11y_label = label.clone();
-            if n == active {
+            if Some(n) == active {
                 a11y_label.push_str(", active");
             }
             if unsaved {
@@ -210,7 +211,7 @@ impl SettingsView {
                         .text_ellipsis()
                         .child(label),
                 )
-                .when(n == active, |b| {
+                .when(Some(n) == active, |b| {
                     b.child(Tag::custom(c.accent_fill, c.accent_text, c.accent).child("In use"))
                 })
                 .when(unsaved, |b| {
@@ -245,7 +246,7 @@ impl SettingsView {
                     .gap_1()
                     .children(tabs),
             )
-            .when(shown.get() != active, |d| {
+            .when_some(shown.filter(|s| Some(s.get()) != active), |d, shown| {
                 d.child(
                     Button::new("activate")
                         .flex_none()
@@ -268,10 +269,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let c = *theme::roles(cx);
-        let (Some(base), Some(meta)) = (self.base_meta(), self.draft_meta()) else {
+        let (Some(base), Some(meta), Some(slot)) = (self.base_meta(), self.draft_meta(), snap.slot)
+        else {
             return div();
         };
-        let is_active = snap.info.current_profile == snap.slot.get();
+        let is_active = snap.active_profile() == Some(slot.get());
         let enabled_count = snap
             .profiles
             .iter()
@@ -313,7 +315,7 @@ impl SettingsView {
             .child(heading(
                 "profile-meta-heading",
                 2,
-                format!("Profile {}", snap.slot.get()),
+                format!("Profile {}", slot.get()),
             ))
             .child(row_with(
                 label_with("Name", name_changed, None, name_revert, &c),
