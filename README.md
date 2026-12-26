@@ -8,6 +8,11 @@ project talks to the mouse directly, by cable or through its dongle. It sets DPI
 polling rate, lift-off, motion sync, angle snap, the status LED, the five buttons
 and the four profiles, keeps a backup before every write, and can put it back.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/inzone-gui-dark.png">
+  <img src="docs/images/inzone-gui-light.png" alt="The inzone-gui window with a simulated mouse: a 3D picture of the mouse with its five buttons labelled, and the profile, DPI, polling rate, lift-off and LED settings beside it">
+</picture>
+
 It is unofficial: not made, endorsed or sponsored by Sony. Read the
 [disclaimer](#disclaimer) before writing to a mouse.
 
