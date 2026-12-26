@@ -122,7 +122,10 @@ enum Command {
         #[command(subcommand)]
         what: SetWhat,
     },
-    /// Write a profile's current settings to onboard memory.
+    /// Write a profile to onboard memory again, the way `get` shows it.
+    ///
+    /// The mouse does not report changes that were sent without --save, so
+    /// they are not in it. To keep one, repeat it with `set --save`.
     Save {
         #[arg(long)]
         profile: Option<u32>,
@@ -289,6 +292,11 @@ fn main() -> Result<()> {
             let slot = resolve_profile(&mouse, requested)?;
             let (modes, targets) = mouse.buttons(slot)?;
             check_left_click(slot, &modes, &targets, &permit)?;
+            println!(
+                "saving profile {} the way `inzone get` shows it; to keep a change that was sent \
+                 without --save, repeat it with `inzone set --save`",
+                slot.get()
+            );
             run_write(&mouse, &permit, || {
                 send(&mouse, &mouse.save_frames(slot)?, allow_write, None)
             })
@@ -411,8 +419,8 @@ fn newest(store: &Store) -> Result<Kept> {
     }
 }
 
-/// Puts the mouse back to how `kept` has it. With `read_first` only what
-/// differs is sent, otherwise everything.
+/// Puts the mouse back to how `kept` has it. With `read_first` only profiles
+/// that differ are saved to onboard memory, otherwise all.
 fn restore(mouse: &AnyMouse, kept: &Kept, read_first: bool, permit: &Permit) -> Result<()> {
     println!("restoring {} ({})", kept.path.display(), kept.label());
     for (slot, s) in kept.backup.settings()? {
@@ -421,9 +429,11 @@ fn restore(mouse: &AnyMouse, kept: &Kept, read_first: bool, permit: &Permit) -> 
     let plan = transaction::plan_restore(mouse, &kept.backup, read_first).context(
         "plan restore; add --no-backup to send the whole backup without reading it first",
     )?;
-    if plan.frames.is_empty() {
-        println!("the mouse holds this already; `inzone backups` lists older ones");
-        return Ok(());
+    if plan.same {
+        println!(
+            "the mouse has this saved already, so this only undoes changes that were not saved; \
+             `inzone backups` lists older ones"
+        );
     }
     if let Some(before) = transaction::checkpoint(
         mouse,
@@ -634,7 +644,18 @@ fn set(
     }
     run_write(mouse, permit, || {
         send(mouse, &frames, allow_write, save.then_some(slot))
-    })
+    })?;
+    if allow_write && !save && frames.iter().any(Frame::is_single_setting) {
+        if matches!(what, SetWhat::Led { .. }) {
+            println!("not saved: the LED only changes with --save");
+        } else {
+            println!(
+                "not saved: `inzone get` still shows the old value, and it is back once the \
+                 mouse is switched off; add --save to keep the change"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn list(all: bool) -> Result<()> {
@@ -933,9 +954,9 @@ mod tests {
             let answer = mouse.get(GetIndex::ProfileFunction, 2).unwrap();
             read::profile_function(&answer).unwrap().led
         };
-        run(&mouse, colour(None), false, false).unwrap();
+        run(&mouse, colour(None), true, false).unwrap();
         assert_eq!(led(), args::led("010203", 35).unwrap());
-        run(&mouse, colour(Some(60)), false, false).unwrap();
+        run(&mouse, colour(Some(60)), true, false).unwrap();
         assert_eq!(led(), args::led("010203", 60).unwrap());
     }
 

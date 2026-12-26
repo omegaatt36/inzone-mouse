@@ -62,9 +62,15 @@ impl SettingsView {
                         .into_any_element(),
                 );
             }
-            Some(Outcome::Sent { frames, saved }) => {
-                let save = if *saved { ", profile saved" } else { "" };
-                let text = format!("Sent {frames} frame(s), all acknowledged{save}.");
+            Some(Outcome::Sent { frames, stored }) => {
+                let sent = format!("Sent {frames} frame(s), all acknowledged");
+                let text = match stored {
+                    Stored::Saved => format!("{sent}, profile saved."),
+                    Stored::LiveOnly => {
+                        format!("{sent}. Not saved, so the changes stay marked.")
+                    }
+                    Stored::NotPartOfIt => format!("{sent}."),
+                };
                 return Some(self.with_way_back(line(text, c.success, false), cx));
             }
             Some(Outcome::Restored { left: 0 }) => {
@@ -417,7 +423,7 @@ impl SettingsView {
             )
             .child(info_tip(
                 "tip-save-after",
-                "Writes changes into flash memory so they persist after power-off",
+                "Without it the mouse forgets the changes when it is switched off, does not report them, and leaves the LED as it is",
             ));
         let dirty = self.dirty();
         let mod_key = if cfg!(target_os = "macos") {

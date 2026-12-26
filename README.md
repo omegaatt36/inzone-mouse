@@ -105,18 +105,24 @@ inzone restore --allow-write        # back to how it was before the last write
 inzone restore <file> --allow-write
 ```
 
-A single `set` most likely changes only the live setting; `--save` (or
-`inzone save`) writes the profile to onboard memory the way Sony's Save button
-does. Firmware update and dongle pairing are not implemented and cannot be
-sent.
+Without `--save`, a `set` of DPI or a button works at once, but `get` goes on
+showing the saved value, and that value is back once the mouse has been switched
+off (seen with the DPI). The LED does not change at all. `--save` also writes
+the profile to onboard memory, the way Sony's Save button does. The mouse does
+not report changes that are not saved, so `inzone save` on its own cannot store
+them: repeat the `set` with `--save`. The active profile, names and the enabled
+switches are not part of a save; the mouse reports them at once. Firmware update
+and dongle pairing are not implemented and cannot be sent.
 
 Before anything is sent, the settings, names and switches of all four profiles
 go into a new file, unless the newest backup already holds the same. If that
 fails, or the mouse holds something that could not be put back later, such as a
 key Sony's web app does not offer, nothing is sent; `--no-backup` goes on
-without it. `restore` sends only what differs, saves the changed profiles to
-onboard memory, and then reads the mouse again to check. It makes a backup first
-too, so running it twice brings you back to where you were.
+without it. `restore` sends every setting of all four profiles, because a change
+that was not saved does not show in what the mouse reports. It saves only the
+profiles that differ to onboard memory, and then reads the mouse again to check.
+It makes a backup first too, so running it twice brings you back to where you
+were.
 
 The files are in `~/.local/share/inzone-mouse/backups` on Linux and
 `~/Library/Application Support/inzone-mouse/backups` on macOS, or wherever
@@ -190,8 +196,10 @@ lists all of them, with what each would change on the mouse as it is now.
 
 Writes follow the same rule as the CLI: without `--allow-write`, Apply
 (`Ctrl/Cmd+Enter`) previews the frames it would send and lets you copy them.
-With "Also save to onboard memory" on, Apply then writes the profile the way
-`inzone set --save` does.
+With "Also save to onboard memory" on, as it is at the start, Apply then writes
+the profile the way `inzone set --save` does. With it off, the changes stay
+marked, because the mouse goes on reporting the saved values, and the next save
+takes them along.
 
 When no button would left-click any more, the window says so (with a Copy
 command button for the CLI undo command), and Apply or Make active asks once

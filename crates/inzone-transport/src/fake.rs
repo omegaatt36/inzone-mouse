@@ -20,6 +20,7 @@ const NAK_INDEX: [u8; 3] = [0xec, 0xfa, 2];
 const NAK_LENGTH: [u8; 3] = [0xec, 0xfa, 3];
 const NAK_DATA: [u8; 3] = [0xec, 0xfa, 4];
 
+/// What a profile has in onboard memory, which is what `get` answers with.
 #[derive(Debug, Clone)]
 pub struct FakeProfile {
     /// The 10-byte profile function block (get 5).
@@ -29,6 +30,25 @@ pub struct FakeProfile {
     /// Remap targets (get 6).
     pub remap: [u8; 15],
     pub name: String,
+}
+
+/// The settings a profile works with, as far as they are known to differ from
+/// onboard memory. `get` does not show them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    pub function: [u8; 10],
+    pub button_modes: [u8; 5],
+    pub remap: [u8; 15],
+}
+
+impl Live {
+    fn of(profile: &FakeProfile) -> Self {
+        Self {
+            function: profile.function,
+            button_modes: profile.button_modes,
+            remap: profile.remap,
+        }
+    }
 }
 
 /// Something that goes wrong with one request.
@@ -67,9 +87,6 @@ pub struct FakeState {
     pub queued_notifications: VecDeque<Frame>,
     /// Profiles that got the last part of a save, in order.
     pub saved: Vec<u8>,
-    /// Whether single-setting writes immediately change what `get` returns.
-    /// Defaults to `true`; set to `false` to match real Mouse-A readback.
-    pub single_sets_update_readback: bool,
     /// Multi-part profile name write currently in progress: (profile, expected chars, buffer).
     pending_name: Option<(u8, u8, String)>,
     /// What happens to the next requests, one entry each; `None` lets one
@@ -110,7 +127,6 @@ impl FakeState {
             noisy: false,
             queued_notifications: VecDeque::new(),
             saved: Vec::new(),
-            single_sets_update_readback: true,
             pending_name: None,
             faults: VecDeque::new(),
         }
@@ -127,6 +143,7 @@ struct Unplugged;
 /// answer or a timeout takes no real time.
 pub struct FakeMouse {
     state: RefCell<FakeState>,
+    live: RefCell<[Live; 4]>,
     now: Cell<Duration>,
     /// Reports on their way to the host and when each arrives, soonest first.
     pending: RefCell<VecDeque<(Duration, Vec<u8>)>>,
@@ -138,6 +155,7 @@ pub struct FakeMouse {
 impl FakeMouse {
     pub fn new(state: FakeState) -> Self {
         Self {
+            live: RefCell::new(state.profiles.each_ref().map(Live::of)),
             state: RefCell::new(state),
             now: Cell::new(Duration::ZERO),
             pending: RefCell::new(VecDeque::new()),
@@ -158,6 +176,11 @@ impl FakeMouse {
 
     pub fn state(&self) -> std::cell::Ref<'_, FakeState> {
         self.state.borrow()
+    }
+
+    /// What each profile works with, saved or not.
+    pub fn live(&self) -> [Live; 4] {
+        self.live.borrow().clone()
     }
 
     pub fn sent(&self) -> Vec<[u8; FRAME_LEN]> {
@@ -258,8 +281,11 @@ impl FakeMouse {
 
 impl FakeMouse {
     /// Applies a set the way the doc describes and returns the answer data.
-    /// Single sets change the profile in place; the real mouse may only change
-    /// the live setting until a save, which is not known yet.
+    ///
+    /// A single set changes the live setting only, and one of the LED changes
+    /// nothing. A save changes onboard memory and the LED. Whether it also
+    /// makes the other settings live is not known, so here it does not, and
+    /// nothing gets to rely on it.
     fn apply_set(&self, request: &Frame) -> Vec<u8> {
         let mut state = self.state.borrow_mut();
         let d = request.data.as_slice();
@@ -327,62 +353,43 @@ impl FakeMouse {
             }
             return ACK.to_vec();
         }
-        let update_readback = state.single_sets_update_readback;
-        let p = &mut state.profiles[usize::from(profile - 1)];
+        let i = usize::from(profile - 1);
+        let p = &mut state.profiles[i];
+        let live = &mut self.live.borrow_mut()[i];
         let ok = match (request.index, d) {
             (0x03, [v]) if *v <= 2 => {
-                if update_readback {
-                    p.function[2] = *v;
-                }
+                live.function[2] = *v;
                 true
             }
-            (0x05, [b, r, g, bl]) if *b <= 100 => {
-                if update_readback {
-                    p.function[6..10].copy_from_slice(&[*b, *r, *g, *bl]);
-                }
-                true
-            }
+            (0x05, [b, _, _, _]) if *b <= 100 => true,
             (0x06, [v]) if *v <= 1 => {
-                if update_readback {
-                    p.function[1] = *v;
-                }
+                live.function[1] = *v;
                 true
             }
-            (0x07, [lo, hi]) => {
-                if valid_dpi(*lo, *hi) {
-                    if update_readback {
-                        p.function[3..5].copy_from_slice(&[*lo, *hi]);
-                    }
-                    true
-                } else {
-                    false
-                }
+            (0x07, [lo, hi]) if valid_dpi(*lo, *hi) => {
+                live.function[3..5].copy_from_slice(&[*lo, *hi]);
+                true
             }
             (0x08, [v]) if *v <= 1 => {
-                if update_readback {
-                    p.function[5] = *v;
-                }
+                live.function[5] = *v;
                 true
             }
             (0x10, [v]) if *v <= 4 => {
-                if update_readback {
-                    p.function[0] = *v;
-                }
+                live.function[0] = *v;
                 true
             }
             (0x09, [b, mode, 0, 0, target @ ..])
                 if (1..=5).contains(b) && valid_mode(*mode) && valid_target(target) =>
             {
-                if update_readback {
-                    let i = usize::from(b - 1);
-                    p.button_modes[i] = *mode;
-                    p.remap[i * 3..i * 3 + 3].copy_from_slice(target);
-                }
+                let i = usize::from(b - 1);
+                live.button_modes[i] = *mode;
+                live.remap[i * 3..i * 3 + 3].copy_from_slice(target);
                 true
             }
             (0x50, _) => match (request.packet.part(), d.len()) {
                 (0, 10) if valid_function(d) => {
                     p.function.copy_from_slice(d);
+                    live.function[6..].copy_from_slice(&d[6..]);
                     true
                 }
                 (1, 5) if d.iter().all(|&m| valid_mode(m)) => {

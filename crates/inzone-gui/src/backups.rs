@@ -144,12 +144,13 @@ impl BackupsPage {
 
     fn render_row(&self, i: usize, row: &Row, cx: &Context<Self>) -> impl IntoElement {
         let c = *theme::roles(cx);
-        let same = row.changes.as_ref().is_some_and(Vec::is_empty);
         let changes: AnyElement = match &row.changes {
             None => hint("Cannot compare it with the mouse now.", &c).into_any_element(),
-            Some(changes) if changes.is_empty() => {
-                hint("The same as the mouse now.", &c).into_any_element()
-            }
+            Some(changes) if changes.is_empty() => hint(
+                "The mouse has this saved. Restoring it only undoes changes that were not saved.",
+                &c,
+            )
+            .into_any_element(),
             Some(changes) => div()
                 .flex()
                 .flex_col()
@@ -203,7 +204,7 @@ impl BackupsPage {
                 Button::new(("restore", i))
                     .label(act)
                     .accessibility_label(format!("{act}: backup of {made}"))
-                    .disabled(same || self.busy)
+                    .disabled(self.busy)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(BackupsEvent::Restore(Box::new(kept.clone())));
                     })),
