@@ -54,7 +54,7 @@ cargo run -p inzone-gui -- --fake dongle
 ```
 
 Run these from the repository. For plain `inzone` and `inzone-gui` commands,
-install them first, see [Build](../README.md#build).
+install them first, see [building.md](building.md).
 
 The fake never opens a HID device, so no permission prompt should appear. The
 app sets up no menu bar yet, so Cmd+Q probably does nothing; closing the window
