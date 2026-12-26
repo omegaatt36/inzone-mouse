@@ -7,7 +7,7 @@
 //!
 //! Writes are locked by default: [`Mouse::set`] refuses until
 //! [`Mouse::allow_writes`] is called, because a wrong write changes the
-//! onboard profiles and the set layouts have not been checked on a device.
+//! onboard profiles.
 
 pub mod fake;
 pub mod recording;

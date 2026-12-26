@@ -349,7 +349,7 @@ impl SettingsView {
         let c = theme::roles(cx);
         let writes = self.device.writes_allowed();
         let mode = if writes {
-            hint("Writes are on: Apply sends to the mouse. The bytes have not been checked on a real Mouse-A.", c)
+            hint("Writes are on: Apply makes a backup and sends to the mouse. Checked on firmware 1.1.1.0 only.", c)
                 .text_color(c.pending_text)
         } else {
             hint(

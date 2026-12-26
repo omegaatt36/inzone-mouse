@@ -77,12 +77,10 @@ permission. Documented in Apple's
 [IOHIDFamily source](https://github.com/apple-oss-distributions/IOHIDFamily)
 (2238.100.59: `IOHIDDevice.cpp` sets the flag, `IOHIDDeviceClass.m` checks it).
 
-Whether the Mouse-A needs it depends on where Sony put the configuration
-reports, which is not known yet:
-
-- on an interface of their own: no prompt expected;
-- on the same interface as the mouse or its keyboard function: macOS asks on
-  first open, and refuses until you allow it.
+On Linux the Mouse-A has the configuration reports on an interface of their own,
+by cable and through the dongle, so no prompt is expected (inferred). Were they on
+the same interface as the mouse or its keyboard function, macOS would ask on first
+open, and refuse until you allow it.
 
 `inzone list` only reads names and IDs, so it should work either way
 (inferred). If one path has both a `[vendor page]` line and a line with

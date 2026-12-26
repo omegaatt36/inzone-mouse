@@ -2,8 +2,8 @@
 //!
 //! The expected bytes are written by hand from `docs/protocol.md`, not taken
 //! from the encoders, and the decoders are not used to check them: a mistake
-//! made on both sides would cancel out. Once a real mouse has been seen, its
-//! recording replaces the doc as the judge.
+//! made on both sides would cancel out. What a real mouse answered is in
+//! `real_mouse.rs`.
 
 use inzone_core::capture::encode_hex;
 use inzone_core::frame::{Frame, FRAME_LEN};

@@ -134,7 +134,7 @@ impl Hid {
 
 /// Chooses the interface that takes the configuration reports: the one at
 /// `path` if given, otherwise the only Mouse-A interface on a vendor usage
-/// page. That page is a guess until a real mouse has been seen.
+/// page. That is ff00 on the cable and ff90 on the dongle, seen on Linux.
 fn pick_interface<'a>(
     devices: &'a [DeviceInfo],
     path: Option<&str>,

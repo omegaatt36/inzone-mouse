@@ -3,8 +3,8 @@
 //!
 //! State is kept as raw wire bytes, not decoded values, so the fake does not
 //! lean on the decoders it is used to test. Its answers follow
-//! `docs/protocol.md`; until that is checked on a device, passing against the
-//! fake proves the code matches the doc, not that it matches the mouse.
+//! `docs/protocol.md`, so passing against the fake proves that the code matches
+//! the doc, not that it matches the mouse.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;

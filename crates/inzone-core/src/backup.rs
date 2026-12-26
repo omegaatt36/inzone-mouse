@@ -2,8 +2,8 @@
 //! in a file and put back later.
 //!
 //! The settings are kept as the bytes the mouse answered with, not as what we
-//! take them to mean. Our reading of them has not been checked on a real
-//! mouse, and a backup should still be right if part of it turns out wrong.
+//! take them to mean. Our reading of them has been checked on one firmware
+//! only, and a backup should still be right if part of it turns out wrong.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

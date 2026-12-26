@@ -8,9 +8,11 @@ desktop app on top of the same crates. Both libraries support Linux, macOS and
 Windows. This project has been built and run on Linux and, with the fake mouse
 only, on [macOS](#macos). Windows is untried.
 
-**Status:** reads and writes are implemented, but nothing has been checked on a
-real mouse yet. Write commands print the frames they would send unless you add
-`--allow-write`. The protocol is in [docs/protocol.md](docs/protocol.md).
+**Status:** reads, writes, backup and restore have been checked on one real mouse
+(model Standard, firmware 1.1.1.0) on Linux, by cable and through the dongle.
+Other firmware, the Fnatic edition, macOS and Windows have not. Write commands
+print the frames they would send unless you add `--allow-write`. The protocol,
+and what is still open about it, is in [docs/protocol.md](docs/protocol.md).
 
 **Unofficial:** this project is not made, endorsed or sponsored by Sony. Read the
 [disclaimer](#disclaimer) before writing to a mouse.
@@ -219,8 +221,8 @@ beside the recorder.
 The mouse is our own model, with no Sony images, 3D files or logos. Its size is
 the published 119.8 x 64.2 x 40.8 mm; the outline and the places of the buttons,
 the wheel and the LED were measured from published photos. The curves between
-the outlines, the colours and the finish are by eye. Which of the two side
-buttons the mouse calls Side 1 has not been checked on a real one yet.
+the outlines, the colours and the finish are by eye. Side 1 is the rear side
+button, as on the real mouse.
 
 GPUI has no 3D, so `inzone-picture` draws the mouse on the CPU, off the UI
 thread, and the window shows the result as an image. Nothing is drawn while
@@ -248,8 +250,8 @@ Corporation or its affiliates. They are used here only to say which mouse the
 software works with.
 
 - **No warranty.** The software is provided as is, and you use it at your own
-  risk. Nothing has been checked on a real mouse yet, so a write may leave the
-  mouse misconfigured or not working. Using unofficial tools may also affect
+  risk. It has been checked on one mouse with firmware 1.1.1.0 only, so a write
+  may leave yours misconfigured or not working. Using unofficial tools may also affect
   its warranty.
 - **Writes are off by default.** Nothing that changes a setting is sent without
   `--allow-write`. Firmware update and dongle pairing cannot be sent at all.
