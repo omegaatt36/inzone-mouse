@@ -1318,7 +1318,8 @@ fn swatch_check_color(hex: u32) -> Hsla {
     }
 }
 
-fn info_tip(id: &'static str, text: &'static str) -> AnyElement {
+fn info_tip(id: &'static str, text: impl Into<SharedString>) -> AnyElement {
+    let text = text.into();
     Button::new(id)
         .xsmall()
         .ghost()
@@ -1326,7 +1327,7 @@ fn info_tip(id: &'static str, text: &'static str) -> AnyElement {
         .w(px(20.))
         .h(px(20.))
         .p_0()
-        .accessibility_label(text)
+        .accessibility_label(text.clone())
         .tooltip(text)
         .into_any_element()
 }
@@ -2600,6 +2601,19 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    /// The line under the title is short, so what does not fit is behind the
+    /// button next to it.
+    #[gpui_kit::test]
+    fn the_header_has_the_firmware_behind_a_button(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let (window, _) = open(cx, false);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find_by_label("firmware 1.2.3.4 · dongle fw 0.1.0.0 / 0.1.0.0");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
