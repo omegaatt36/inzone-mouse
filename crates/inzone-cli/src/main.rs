@@ -22,8 +22,8 @@ use inzone_transport::{AnyMouse, TransportError};
 /// Read and change the settings of a Sony INZONE Mouse-A without a browser.
 ///
 /// `set`, `save` and `restore` only print what they would send unless
-/// --allow-write is given. Their byte layouts come from Sony's web app and have
-/// not been checked on a real mouse yet. Before anything is sent, the state of
+/// --allow-write is given. They have been checked on a real mouse with
+/// firmware 1.1.1.0 only. Before anything is sent, the state of
 /// all four profiles goes into a backup file.
 #[derive(Parser)]
 #[command(name = "inzone", version)]

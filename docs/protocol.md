@@ -7,13 +7,16 @@ JavaScript on 2026-12-22. No Sony code is copied here.
 Every statement below is one of:
 
 - **Seen**: the web app's code does exactly this.
+- **Real mouse**: watched on one Mouse-A, model Standard, firmware `1.1.1.0`
+  for mouse and dongle, on Linux on 2026-12-26.
 - **Inferred**: a reading of the code or the UI that has not been checked on a device.
 - **Unknown**: not covered by the web app.
 
-Basic reads (`get` 0, 1, 2, 4, 5, 6, 7, 9) and writes (`set` 2 profile name,
-`set` 7 DPI, `set` 80 save profile) have been checked on a real wired Mouse-A
-(firmware `1.1.1.0` on Linux). The dongle, notifications, remapped buttons,
-and the remaining set commands have not been checked yet.
+On that mouse, by cable and through the dongle, `get` 0, 1, 2, 4, 5, 6, 7 and 9
+answered in the layouts below, `get` 3 through the dongle too, and every `set`
+that `inzone` can send was acknowledged and did what the tables say, apart from
+what [Single-value sets](#single-value-sets) describes. What is still open is
+under [Gaps](#gaps-to-fill-on-a-real-device).
 
 ## Devices
 
@@ -25,9 +28,14 @@ and the remaining set commands have not been checked yet.
 
 The web app requests all three IDs and then keeps the HID interface whose
 single top-level collection has exactly one input report and one output
-report (Seen). Its usage page is not in the code; it is probably a vendor page
-(`0xFF00` or above) (Inferred). `inzone list` and `inzone descriptor` show
-which interface it is on a real system.
+report (Seen). Its usage page is not in the code. On Linux it is an interface of
+its own, apart from the ones for the pointer, the keyboard and media keys (Real
+mouse):
+
+| What | interface | usage page | usage |
+|---|---|---|---|
+| Cable | 2 | `FF00` | `0001` |
+| Dongle | 2 | `FF90` | `FF00` |
 
 ## Transport
 
@@ -39,6 +47,8 @@ which interface it is on a real system.
   gives up on an answer after 1 s, and resends up to 3 times (Seen).
 - An input report is the answer when its command and index bytes match the
   request; anything else is ignored, except notifications (Seen).
+- An answer repeats the packet byte of its request, also in parts of a name and
+  of a save (Real mouse). Whether a refusal does is Unknown.
 
 ## Frame
 
@@ -86,7 +96,7 @@ packet high nibble.
 | 9 | charge status | no | 0 not charging, 1 charging | Seen |
 
 Wireless status only makes sense through the dongle (Inferred: the UI only
-uses it when not on the cable).
+uses it when not on the cable). `CC` has been seen there; `DD` has not.
 
 ### Device information (get 0)
 
@@ -103,7 +113,7 @@ uses it when not on the cable).
 With the mouse switched off or on its cable, the dongle answers this request with
 `data_len` 0. The bytes after it still name the dongle: PID and VID, zeros for the
 mouse firmware, the two dongle firmwares, and 0 for the active profile. (Real
-dongle, firmware `1.1.1.0`.) What it answers to other requests in that state,
+mouse.) What it answers to other requests in that state,
 `get` 3 included, has not been seen.
 
 Firmware versions print as the four bytes in reverse order, each in hex,
@@ -123,12 +133,17 @@ joined by dots (Seen). The UI labels model 1 as the "FNATIC model" (Seen).
 
 All Seen. The UI offers every polling rate in both modes; Sony's spec page
 says the cable is limited to 1000 Hz (Inferred: the mouse caps it itself).
+Through the dongle, a saved 4000 Hz reads back as such (Real mouse).
 
 ### Buttons (get 6, 7, 8)
 
-Button order everywhere: left, right, middle, side1, side2 (Seen). The mouse
-has six buttons; the sixth is not remappable in the web app (Inferred from
-the UI only listing five).
+Button order everywhere: left, right, middle, side1, side2 (Seen). `side1` is the
+rear side button, nearer the palm, and `side2` the front one (Real mouse).
+
+The sixth button, on the bottom, is not remappable in the web app (Inferred from
+the UI only listing five). A short press changes the profile. Held for about two
+seconds with the cable out, it switches the mouse off, and held again, on (Real
+mouse).
 
 Mode byte (get 7): `FF` default, `00` off, `40` remapped (Seen).
 
@@ -167,7 +182,8 @@ was left empty (Seen), so whether the mouse takes an empty one is Unknown.
 | 2 | charge status changed | as get 9 |
 | 3 | battery changed | as get 4 |
 
-All Seen.
+All Seen. Through the dongle, wireless status came when the mouse was switched
+off and on, and charge status when it was put on a charger (Real mouse).
 
 ## Set commands (command `0x20`)
 
@@ -195,8 +211,10 @@ Per-profile sets put the profile in the packet high nibble (Seen).
 The web app sends the single-value sets (3, 5..9, 16) while the user moves a
 control, and sends **save profile** when the user presses Save (Seen).
 
-What a real mouse does with a single-value set (firmware `1.1.1.0`, cable and
-dongle) is this:
+### Single-value sets
+
+What the mouse does with them (Real mouse, by cable; through the dongle, only a
+polling rate was sent without a save):
 
 - It acknowledges each of them, but `get` 5, 6 and 7 go on answering with what
   the last save profile stored. A program that builds a save from those answers
@@ -215,6 +233,8 @@ Not known: what a single-value set does when it names a profile that is not in
 use, and whether save profile makes the settings in it live if they differ from
 the live ones.
 
+### Save profile
+
 Save profile is three packets with part numbers 0, 1, 2 (Seen):
 
 - part 0: the 10-byte profile function block
@@ -232,31 +252,25 @@ Each part is acknowledged after about 21 ms, a single-value set after about 2 ms
 
 ## Gaps to fill on a real device
 
-1. Which interface (usage page / usage) carries these reports on Linux, macOS
-   and Windows: `inzone list` and `inzone descriptor <path>`. On macOS it also
-   decides whether Input Monitoring is needed, see [macos.md](macos.md).
-2. That get answers really look as described: `inzone info`, `inzone get`.
-   On wired Mouse-A firmware `1.1.1.0`, `get` 0, 1, 2, 4, 5, 6, 7 and 9 matched
-   the layouts above; dongle (`get` 3), factory defaults (`get` 8), remapped
-   button targets, and notifications (`0x99`) remain unchecked.
-3. Whether single sets persist across a power cycle without save profile.
-   On wired Mouse-A firmware `1.1.1.0`, `set` 7 (DPI) did not update `get` 5
-   readback without `save profile` (`0x50`); power-cycle persistence and other
-   single-value sets remain unchecked.
-4. Whether the cable really caps the polling rate at 1000 Hz.
-5. Whether an answer repeats the packet byte of its request. If it does,
-   comparing it would tell a late answer to an earlier request apart from the
-   one being waited for, and the wait after a resend could go. On wired Mouse-A
-   firmware `1.1.1.0`, every observed `get` and `set` response echoed the
-   request's `packet` byte (`0x00`, `0x10`..`0x40`, `0x11`, `0x12`); dongle and
-   NAK responses remain unchecked.
+1. The interface on macOS and Windows: `inzone list`. On macOS it also decides
+   whether Input Monitoring is needed, see [macos.md](macos.md).
+2. What the web app shows for a profile that `inzone` wrote, and the other way
+   round.
+3. The button factory defaults (`get` 8), and what `get` 6 and 7 answer once a
+   remapped button is saved. The remaps were only tried without a save. For a
+   mouse button target, the last byte may be `00` or `FF`.
+4. What a refusal looks like, its packet byte included. If it repeats that of the
+   request like other answers do, comparing it would tell a late answer to an
+   earlier request apart from the one being waited for, and the wait after a
+   resend could go.
+5. Whether the cable really caps the polling rate at 1000 Hz.
+6. Through the dongle with the mouse switched off, what comes back for anything
+   but `get` 0.
+7. The two open questions at the end of
+   [Single-value sets](#single-value-sets).
 
-For 3 to 5, capture the web app with `tools/webhid-logger.js` while changing
-one control at a time, then compare with `inzone capture <file> --diff`.
-
-For 2 and 5, `inzone --log info.jsonl info` and `inzone --log get.jsonl get`
-keep the bytes even when nothing can be decoded. With the profile names changed
-to something harmless, such a log can be committed and played back through
-`inzone_transport::recording::ReplayPort`, so tests check the decoders against
-a real mouse. A name's characters are in the answers to get 2, and its length
-in part 0.
+`inzone --log <file>` keeps the bytes of a run even when nothing can be decoded.
+With the profile names changed to something harmless, such a log can be
+committed and played back through `inzone_transport::recording::ReplayPort`, so
+tests check the decoders against a real mouse. A name's characters are in the
+answers to get 2, and its length in part 0.

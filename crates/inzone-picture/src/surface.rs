@@ -9,8 +9,7 @@ use crate::shape;
 pub const LEFT: u8 = 0;
 pub const RIGHT: u8 = 1;
 pub const MIDDLE: u8 = 2;
-/// Drawn as the rear thumb button. Which one the mouse calls Side 1 has not
-/// been checked on a real one.
+/// The rear thumb button, as on the real mouse.
 pub const SIDE1: u8 = 3;
 pub const SIDE2: u8 = 4;
 /// Any part of the mouse that is not a button.

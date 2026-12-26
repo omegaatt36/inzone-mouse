@@ -2,7 +2,7 @@
 //!
 //! Each function returns the frames to send, in order. The mouse answers each
 //! frame with an ack. Layouts follow `docs/protocol.md`, which comes from
-//! Sony's web app and has not been checked against a device yet.
+//! Sony's web app and says what a real mouse has been seen to take.
 
 use thiserror::Error;
 
