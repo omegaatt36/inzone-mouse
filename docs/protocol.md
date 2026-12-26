@@ -124,16 +124,18 @@ joined by dots (Seen). The UI labels model 1 as the "FNATIC model" (Seen).
 ```
 0     polling rate: 0=500 1=1000 2=2000 3=4000 4=8000 Hz
 1     angle snap (Sony code: sensorSnap) 0/1
-2     lift-off distance: 0 short, 1 middle, 2 long
+2     lift-off distance: 0 short, 1 middle, 2 long (UI: 0.7, 1 and 2 mm)
 3..5  DPI: (dpi / 50) - 1, little endian u16; DPI is 100..30000 in steps of 50
 5     motion sync 0/1
 6     LED brightness 0..100 (Sony code: alpha)
 7..10 LED red, green, blue
 ```
 
-All Seen. The UI offers every polling rate in both modes; Sony's spec page
-says the cable is limited to 1000 Hz (Inferred: the mouse caps it itself).
-Through the dongle, a saved 4000 Hz reads back as such (Real mouse).
+All Seen. The UI offers every polling rate in both modes, and says that on the
+cable the mouse switches to 1000 Hz by itself when a higher one is set (Seen, not
+measured). Through the dongle, a saved 4000 Hz reads back as such (Real mouse).
+The web app has no control for the LED brightness: a new colour goes out with 100
+(Seen).
 
 ### Buttons (get 6, 7, 8)
 
@@ -214,13 +216,14 @@ control, and sends **save profile** when the user presses Save (Seen).
 ### Single-value sets
 
 What the mouse does with them (Real mouse, by cable; through the dongle, only a
-polling rate was sent without a save):
+polling rate and DPI were sent without a save):
 
 - It acknowledges each of them, but `get` 5, 6 and 7 go on answering with what
   the last save profile stored. A program that builds a save from those answers
   has to fold in what it has just sent, and cannot learn about changes that were
   sent before it started.
-- DPI (7) and buttons (9) work at once.
+- DPI (7) and buttons (9) of the profile in use work at once.
+- A DPI set for a profile that is not in use leaves the cursor as it is.
 - The LED (5) keeps its colour until the profile is saved.
 - What lift-off (3), angle snap (6), motion sync (8) and polling rate (16) do
   before a save has not been measured. Saved, they show in `get`.
@@ -229,9 +232,16 @@ polling rate was sent without a save):
 - Active profile (0), enabled profiles (1) and names (2) show in `get` without a
   save. Whether they outlast switching the mouse off has not been checked.
 
-Not known: what a single-value set does when it names a profile that is not in
-use, and whether save profile makes the settings in it live if they differ from
-the live ones.
+A save profile of the profile in use is applied at once, not only stored, and
+replaces what single-value sets had changed (Real mouse, through the dongle). With
+1600 DPI stored, an unsaved 400 slowed the cursor down; a save profile holding the
+stored 1600 put it back to 1600 at once. This was watched with the DPI only. The LED
+also takes its new colour from a save, see above; that the other settings do the same
+is Inferred.
+
+Not known: whether an unsaved set for a profile that is not in use takes effect once
+that profile is switched to, and whether settings other than the DPI leave the profile
+in use alone too.
 
 ### Save profile
 
@@ -263,10 +273,10 @@ Each part is acknowledged after about 21 ms, a single-value set after about 2 ms
    request like other answers do, comparing it would tell a late answer to an
    earlier request apart from the one being waited for, and the wait after a
    resend could go.
-5. Whether the cable really caps the polling rate at 1000 Hz.
+5. Whether the polling rate on the cable really stays at 1000 Hz.
 6. Through the dongle with the mouse switched off, what comes back for anything
    but `get` 0.
-7. The two open questions at the end of
+7. The open questions at the end of
    [Single-value sets](#single-value-sets).
 
 `inzone --log <file>` keeps the bytes of a run even when nothing can be decoded.
