@@ -203,8 +203,9 @@ impl Backup {
     /// has saved: it does not report a change that was sent and not saved, so
     /// the only way to undo one is to send the setting again.
     ///
-    /// The profile in use comes last. If the mouse should apply a setting at
-    /// once whatever profile it names, the right one still wins.
+    /// The profile in use comes last. A DPI for another profile leaves the
+    /// one in use alone, but if the mouse should apply some other setting
+    /// whatever profile it names, the right one still wins.
     pub fn restore_frames(&self, now: Option<&Backup>) -> Result<Vec<Frame>, BackupError> {
         self.frames(now, true)
     }

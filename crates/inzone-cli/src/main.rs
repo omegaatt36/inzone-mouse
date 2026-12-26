@@ -109,7 +109,7 @@ enum Command {
         #[arg(long, global = true)]
         allow_write: bool,
         /// Afterwards, write the whole profile to onboard memory, as Sony's
-        /// Save button does.
+        /// Save button does. Earlier changes that were not saved are undone.
         #[arg(long, global = true)]
         save: bool,
         /// Go on even if the profile ends up with no left click.
@@ -125,7 +125,8 @@ enum Command {
     /// Write a profile to onboard memory again, the way `get` shows it.
     ///
     /// The mouse does not report changes that were sent without --save, so
-    /// they are not in it. To keep one, repeat it with `set --save`.
+    /// they are not in it, and saving the profile in use undoes them. To keep
+    /// one, repeat it with `set --save`.
     Save {
         #[arg(long)]
         profile: Option<u32>,
@@ -293,8 +294,8 @@ fn main() -> Result<()> {
             let (modes, targets) = mouse.buttons(slot)?;
             check_left_click(slot, &modes, &targets, &permit)?;
             println!(
-                "saving profile {} the way `inzone get` shows it; to keep a change that was sent \
-                 without --save, repeat it with `inzone set --save`",
+                "saving profile {} the way `inzone get` shows it, which undoes changes that were \
+                 sent without --save; to keep one, repeat it with `inzone set --save`",
                 slot.get()
             );
             run_write(&mouse, &permit, || {

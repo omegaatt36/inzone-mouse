@@ -283,9 +283,10 @@ impl FakeMouse {
     /// Applies a set the way the doc describes and returns the answer data.
     ///
     /// A single set changes the live setting only, and one of the LED changes
-    /// nothing. A save changes onboard memory and the LED. Whether it also
-    /// makes the other settings live is not known, so here it does not, and
-    /// nothing gets to rely on it.
+    /// nothing. A save changes onboard memory and the LED. On a real mouse it
+    /// makes the DPI of the profile in use live as well, and the other
+    /// settings most likely too. The fake leaves that out, so that nothing
+    /// gets to rely on it.
     fn apply_set(&self, request: &Frame) -> Vec<u8> {
         let mut state = self.state.borrow_mut();
         let d = request.data.as_slice();
